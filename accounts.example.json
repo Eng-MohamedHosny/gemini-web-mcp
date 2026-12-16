@@ -1,0 +1,13 @@
+{
+  "accounts": [
+    {
+      "name": "web-account-1",
+      "authuser": 0,
+      "default_model": "gemini-4-neon",
+      "cookie_header": "PASTE_FULL_COOKIE_HEADER_FROM_DEVTOOLS_OR_USE_cookie_json_FILE",
+      "cookie_json_file": null,
+      "proxy": null,
+      "enabled": true
+    }
+  ]
+}

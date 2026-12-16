@@ -1,0 +1,16 @@
+{
+  "name": "gemini-web-planner",
+  "version": "1.0.0",
+  "description": "Local MCP server that bridges **Gemini Web (Neon)** as an autonomous read-only planner/reviewer with **Antigravity (Hydrogen)** as executor.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "playwright-core": "^1.66.0"
+  }
+}

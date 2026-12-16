@@ -1,0 +1,28 @@
+# Secrets, cookies, and browser profiles (NEVER commit)
+accounts.json
+sessions.json
+cookies.json
+*.cookie*
+.env
+.env.*
+profiles/
+
+# Virtual environments & dependencies
+.venv/
+venv/
+node_modules/
+
+# Python artifacts & backups
+__pycache__/
+*.py[cod]
+*.bak*
+*.tmp
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

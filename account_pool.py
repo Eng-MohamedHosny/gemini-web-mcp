@@ -1,0 +1,633 @@
+"""Multi-account Gemini Web cookie pool and chat session manager (PR #387 live web transport)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from gemini_webapi import GeminiClient
+
+try:
+    from gemini_webapi.exceptions import (
+        AuthError,
+        TemporarilyBlockedError,
+        UsageLimitExceededError,
+    )
+except ImportError:  # pragma: no cover - defensive fallback
+    AuthError = TemporarilyBlockedError = UsageLimitExceededError = ()  # type: ignore[misc,assignment]
+
+DEFAULT_ACCOUNTS_PATH = Path(__file__).parent / "accounts.json"
+DEFAULT_SESSIONS_PATH = Path(__file__).parent / "sessions.json"
+
+_QUOTA_ERROR_KEYWORDS = (
+    "usage limit",
+    "rate limit",
+    "429",
+    "quota",
+    "temporarily blocked",
+    "too many requests",
+)
+_AUTH_ERROR_KEYWORDS = (
+    "auth",
+    "cookie",
+    "login",
+    "sign in",
+    "unauthorized",
+    "401",
+    "403",
+    "expired",
+    "snlm0e",
+)
+
+
+def _classify_error(exc: Exception) -> tuple[str, int, bool]:
+    """Return (category, cooldown_seconds, reset_client) for a send/client error."""
+    msg = str(exc).lower()
+    if (
+        isinstance(exc, (UsageLimitExceededError, TemporarilyBlockedError))
+        or any(k in msg for k in _QUOTA_ERROR_KEYWORDS)
+    ):
+        return ("quota", 600, False)
+    if (
+        isinstance(exc, AuthError)
+        or any(k in msg for k in _AUTH_ERROR_KEYWORDS)
+    ):
+        return ("auth", 1800, True)
+    return ("error", 180, False)
+
+
+def _extract_serializable_metadata(chat: Any) -> list[Any] | dict[str, Any] | None:
+    """Extract JSON-serializable list/dict from chat.metadata if available."""
+    meta = getattr(chat, "metadata", None)
+    if not isinstance(meta, (list, dict)):
+        return None
+    try:
+        return json.loads(json.dumps(meta))
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_cookie_input(
+    cookie_header: str | None = None,
+    cookie_json_file: str | None = None,
+    legacy_item: dict[str, Any] | None = None,
+) -> dict[str, str] | str | None:
+    """Accept full Cookie header string, Cookie-Editor JSON string/file, or cookie dict."""
+    if cookie_json_file:
+        p = Path(cookie_json_file)
+        if not p.is_absolute():
+            p = DEFAULT_ACCOUNTS_PATH.parent / p
+        if p.is_file():
+            raw_json = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw_json, list):
+                return {
+                    str(c["name"]): str(c["value"])
+                    for c in raw_json
+                    if isinstance(c, dict) and c.get("name") and c.get("value") is not None
+                }
+            if isinstance(raw_json, dict):
+                return {str(k): str(v) for k, v in raw_json.items() if v is not None}
+
+    if cookie_header:
+        s = cookie_header.strip()
+        if s and not s.startswith("PASTE_"):
+            # Also support pasting Cookie-Editor JSON directly into cookie_header
+            if s.startswith("[") or s.startswith("{"):
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, list):
+                        return {
+                            str(c["name"]): str(c["value"])
+                            for c in parsed
+                            if isinstance(c, dict) and c.get("name") and c.get("value") is not None
+                        }
+                    if isinstance(parsed, dict):
+                        return {str(k): str(v) for k, v in parsed.items() if v is not None}
+                except json.JSONDecodeError:
+                    pass
+            if s.lower().startswith("cookie:"):
+                s = s[7:].strip()
+            return s
+
+    if legacy_item:
+        cookies: dict[str, str] = {}
+        mapping = {
+            "secure_1psid": "__Secure-1PSID",
+            "secure_1psidts": "__Secure-1PSIDTS",
+            "secure_1psidcc": "__Secure-1PSIDCC",
+        }
+        for k, ck in mapping.items():
+            val = (legacy_item.get(k) or "").strip()
+            if val and not val.startswith("PASTE_"):
+                cookies[ck] = val
+        for ek, ev in (legacy_item.get("extra_cookies") or {}).items():
+            if ek and ev:
+                cookies[str(ek)] = str(ev)
+        if cookies:
+            return cookies
+
+    return None
+
+
+@dataclass
+class AccountSlot:
+    name: str
+    cookies: dict[str, str] | str
+    authuser: int = 0
+    default_model: str = "neon"
+    proxy: str | None = None
+    enabled: bool = True
+    client: GeminiClient | None = None
+    initialized: bool = False
+    available_models: list[str] = field(default_factory=list)
+    cooldown_until: float = 0.0
+    last_error: str | None = None
+    success_count: int = 0
+    error_count: int = 0
+    last_used_at: float | None = None
+
+
+@dataclass
+class NeonSession:
+    session_id: str
+    account_name: str
+    workspace_dir: str
+    model: str
+    chat: Any
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    turns: int = 0
+
+
+def _pick_model_name(client: GeminiClient, requested: str | None, fallback_default: str) -> str | None:
+    """Resolve requested model against live account models (supports 'neon', 'gemini-4-neon', etc.)."""
+    target = (requested or fallback_default or "").strip()
+    if not target or target.lower() in ("auto", "default", "unspecified"):
+        return None
+    try:
+        models = client.list_models()
+    except Exception:
+        return target
+
+    avail = [m for m in models if getattr(m, "is_available", True)]
+    t_low = target.lower()
+    # Exact match on model_name / slug / display_name / aliases
+    for m in avail:
+        names = [
+            (m.model_name or "").lower(),
+            (m.slug or "").lower(),
+            (m.display_name or "").lower(),
+            *[a.lower() for a in (m.aliases or [])],
+        ]
+        if t_low in names:
+            return m.model_name
+    # Substring match (e.g. 'neon' -> 'gemini-4-neon' or 'pro' -> pro model)
+    for m in avail:
+        hay = " ".join([
+            (m.model_name or "").lower(),
+            (m.slug or "").lower(),
+            (m.display_name or "").lower(),
+            *[a.lower() for a in (m.aliases or [])],
+        ])
+        if t_low in hay:
+            return m.model_name
+    return target
+
+
+class AccountPool:
+    def __init__(
+        self,
+        accounts_path: Path | None = None,
+        sessions_path: Path | None = None,
+    ) -> None:
+        self.accounts_path = accounts_path or Path(
+            os.environ.get("GEMINI_WEB_ACCOUNTS_FILE", str(DEFAULT_ACCOUNTS_PATH))
+        )
+        if sessions_path is not None:
+            self.sessions_path = sessions_path
+        elif os.environ.get("GEMINI_WEB_SESSIONS_FILE"):
+            self.sessions_path = Path(os.environ["GEMINI_WEB_SESSIONS_FILE"])
+        elif accounts_path is not None:
+            self.sessions_path = self.accounts_path.parent / "sessions.json"
+        else:
+            self.sessions_path = DEFAULT_SESSIONS_PATH
+
+        self.slots: list[AccountSlot] = []
+        self.sessions: dict[str, NeonSession] = {}
+        self._persisted_sessions: dict[str, dict[str, Any]] = {}
+        self._rr_index = 0
+        self._lock = asyncio.Lock()
+        self.reload_accounts()
+        self._load_persisted_sessions()
+
+    def _load_persisted_sessions(self) -> None:
+        self._persisted_sessions = {}
+        if not self.sessions_path.is_file():
+            return
+        try:
+            raw = json.loads(self.sessions_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        entries = raw.get("sessions") if isinstance(raw, dict) and isinstance(raw.get("sessions"), dict) else raw
+        if not isinstance(entries, dict):
+            return
+        allowed_keys = {
+            "session_id",
+            "account_name",
+            "workspace_dir",
+            "model",
+            "turns",
+            "created_at",
+            "updated_at",
+            "chat_metadata",
+        }
+        for sid, rec in entries.items():
+            if not isinstance(sid, str) or not isinstance(rec, dict):
+                continue
+            sanitized = {k: v for k, v in rec.items() if k in allowed_keys}
+            sanitized.setdefault("session_id", sid)
+            self._persisted_sessions[sid] = sanitized
+
+    def _write_persisted_sessions(self) -> None:
+        payload = {"sessions": self._persisted_sessions}
+        self.sessions_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.sessions_path.with_name(f"{self.sessions_path.name}.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.sessions_path)
+
+    def save_session(self, session_id: str) -> None:
+        session = self.sessions.get(session_id)
+        if session is None:
+            return
+        now = time.time()
+        session.updated_at = now
+        self._persisted_sessions[session_id] = {
+            "session_id": session.session_id,
+            "account_name": session.account_name,
+            "workspace_dir": session.workspace_dir,
+            "model": session.model,
+            "turns": session.turns,
+            "created_at": session.created_at,
+            "updated_at": session.updated_at,
+            "chat_metadata": _extract_serializable_metadata(session.chat),
+        }
+        self._write_persisted_sessions()
+
+    def _get_slot(self, account_name: str) -> AccountSlot | None:
+        for slot in self.slots:
+            if slot.name == account_name:
+                return slot
+        return None
+
+    def reload_accounts(self) -> int:
+        slots: list[AccountSlot] = []
+        if self.accounts_path.is_file():
+            raw = json.loads(self.accounts_path.read_text(encoding="utf-8"))
+            for item in raw.get("accounts", []):
+                cookies = _parse_cookie_input(
+                    cookie_header=item.get("cookie_header"),
+                    cookie_json_file=item.get("cookie_json_file"),
+                    legacy_item=item,
+                )
+                if not cookies:
+                    continue
+                slots.append(
+                    AccountSlot(
+                        name=str(item.get("name") or f"account-{len(slots) + 1}"),
+                        cookies=cookies,
+                        authuser=int(item.get("authuser", 0) or 0),
+                        default_model=str(item.get("default_model") or "neon"),
+                        proxy=item.get("proxy") or None,
+                        enabled=bool(item.get("enabled", True)),
+                    )
+                )
+
+        if not slots:
+            env_cookie = (os.environ.get("GEMINI_WEB_COOKIE") or "").strip()
+            if env_cookie:
+                parsed = _parse_cookie_input(cookie_header=env_cookie)
+                if parsed:
+                    slots.append(
+                        AccountSlot(
+                            name="env-account",
+                            cookies=parsed,
+                            authuser=int(os.environ.get("GEMINI_WEB_AUTHUSER", "0") or 0),
+                        )
+                    )
+
+        self.slots = slots
+        return len(slots)
+
+    async def _ensure_client(self, slot: AccountSlot) -> GeminiClient:
+        if slot.client is not None and slot.initialized:
+            return slot.client
+        client = GeminiClient(
+            cookies=slot.cookies,
+            proxy=slot.proxy,
+            authuser=slot.authuser,
+            timezone="Africa/Cairo",
+        )
+        try:
+            await asyncio.wait_for(
+                client.init(
+                    timeout=35,
+                    auto_close=False,
+                    auto_refresh=True,
+                    verbose=False,
+                    authuser=slot.authuser,
+                ),
+                timeout=40,
+            )
+        except asyncio.TimeoutError as exc:
+            try:
+                await client.close()
+            except Exception:
+                pass
+            raise RuntimeError("Gemini Web init timed out (cookies expired or rejected).") from exc
+
+        slot.client = client
+        slot.initialized = True
+        slot.last_error = None
+        try:
+            slot.available_models = [
+                f"{m.model_name} ({m.display_name})"
+                for m in client.list_models()
+                if getattr(m, "is_available", True)
+            ]
+        except Exception:
+            slot.available_models = []
+        return client
+
+    def _ordered_candidates(self) -> list[AccountSlot]:
+        now = time.time()
+        enabled = [s for s in self.slots if s.enabled]
+        if not enabled:
+            return []
+        rotated = enabled[self._rr_index % len(enabled) :] + enabled[: self._rr_index % len(enabled)]
+        self._rr_index = (self._rr_index + 1) % len(enabled)
+        ready = [s for s in rotated if s.cooldown_until <= now]
+        cooling = [s for s in rotated if s.cooldown_until > now]
+        return ready + cooling
+
+    async def create_session(
+        self,
+        workspace_dir: str,
+        model: str | None = None,
+        account_name: str | None = None,
+    ) -> NeonSession:
+        async with self._lock:
+            if not self.slots:
+                self.reload_accounts()
+            if not self.slots:
+                raise RuntimeError(
+                    f"No configured Gemini Web accounts found in {self.accounts_path}. "
+                    "Add a full Cookie header (from DevTools Network tab) or cookie_json_file."
+                )
+
+            if account_name:
+                candidates = [s for s in self.slots if s.name == account_name and s.enabled]
+                if not candidates:
+                    raise RuntimeError(f"Requested account {account_name!r} not found or disabled.")
+            else:
+                candidates = self._ordered_candidates()
+
+            errors: list[str] = []
+            for slot in candidates:
+                try:
+                    client = await self._ensure_client(slot)
+                    resolved_model = _pick_model_name(client, model, slot.default_model)
+                    chat = client.start_chat(model=resolved_model) if resolved_model else client.start_chat()
+                    sid = f"neon-{uuid.uuid4().hex[:10]}"
+                    session = NeonSession(
+                        session_id=sid,
+                        account_name=slot.name,
+                        workspace_dir=str(Path(workspace_dir).resolve()),
+                        model=resolved_model or "default",
+                        chat=chat,
+                    )
+                    self.sessions[sid] = session
+                    self.save_session(sid)
+                    return session
+                except Exception as exc:
+                    slot.initialized = False
+                    slot.client = None
+                    slot.error_count += 1
+                    slot.last_error = str(exc)
+                    slot.cooldown_until = time.time() + 180
+                    errors.append(f"{slot.name}: {exc}")
+
+            raise RuntimeError("All Gemini Web accounts failed to initialize: " + " | ".join(errors))
+
+    def get_session(self, session_id: str) -> NeonSession:
+        session = self.sessions.get(session_id)
+        if not session:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        return session
+
+    async def get_or_restore_session(self, session_id: str) -> NeonSession:
+        existing = self.sessions.get(session_id)
+        if existing is not None:
+            return existing
+
+        async with self._lock:
+            existing = self.sessions.get(session_id)
+            if existing is not None:
+                return existing
+
+            rec = self._persisted_sessions.get(session_id)
+            if rec is None:
+                raise KeyError(f"Unknown session_id: {session_id}")
+
+            if not self.slots:
+                self.reload_accounts()
+
+            account_name = str(rec.get("account_name") or "")
+            slot = next((s for s in self.slots if s.name == account_name and s.enabled), None)
+            if slot is None:
+                raise RuntimeError(
+                    f"Persisted session {session_id!r} references unavailable or disabled account {account_name!r}."
+                )
+
+            client = await self._ensure_client(slot)
+            saved_model = rec.get("model")
+            resolved_model = _pick_model_name(client, saved_model, slot.default_model)
+            saved_metadata = rec.get("chat_metadata")
+
+            start_kwargs: dict[str, Any] = {}
+            if resolved_model:
+                start_kwargs["model"] = resolved_model
+            if saved_metadata is not None:
+                start_kwargs["metadata"] = saved_metadata
+
+            try:
+                chat = client.start_chat(**start_kwargs)
+            except TypeError:
+                start_kwargs.pop("metadata", None)
+                chat = client.start_chat(**start_kwargs)
+
+            session = NeonSession(
+                session_id=session_id,
+                account_name=slot.name,
+                workspace_dir=str(rec.get("workspace_dir") or ""),
+                model=resolved_model or (str(saved_model) if saved_model else "default"),
+                chat=chat,
+                created_at=float(rec.get("created_at") or time.time()),
+                updated_at=float(rec.get("updated_at") or time.time()),
+                turns=int(rec.get("turns") or 0),
+            )
+            self.sessions[session_id] = session
+            return session
+
+    async def send_with_failover(
+        self,
+        session_id: str,
+        prompt: str,
+        *,
+        files: Any = None,
+        thinking_level: Any = None,
+        timeout: float = 180.0,
+    ) -> tuple[Any, NeonSession, bool]:
+        session = await self.get_or_restore_session(session_id)
+        primary_slot = self._get_slot(session.account_name)
+
+        try:
+            resp = await asyncio.wait_for(
+                session.chat.send_message(prompt, files=files, thinking_level=thinking_level),
+                timeout=timeout,
+            )
+            if primary_slot is not None:
+                primary_slot.success_count += 1
+                primary_slot.last_used_at = time.time()
+                primary_slot.last_error = None
+            session.turns += 1
+            self.save_session(session.session_id)
+            return (resp, session, False)
+        except Exception as primary_exc:
+            category, cooldown_sec, reset_client = _classify_error(primary_exc)
+            failed_account = session.account_name
+            if primary_slot is not None:
+                primary_slot.error_count += 1
+                primary_slot.last_error = f"{category}: {primary_exc}"
+                primary_slot.cooldown_until = time.time() + cooldown_sec
+                if reset_client:
+                    primary_slot.initialized = False
+                    primary_slot.client = None
+
+            now = time.time()
+            backups = [
+                s
+                for s in self.slots
+                if s.enabled and s.name != failed_account and s.cooldown_until <= now
+            ]
+            if not backups:
+                raise RuntimeError(
+                    f"Gemini Web send failed on account {failed_account!r} ({category}: {primary_exc}) "
+                    "and no healthy backup account is available."
+                ) from primary_exc
+
+            backup_slot = backups[0]
+            try:
+                async with self._lock:
+                    client = await self._ensure_client(backup_slot)
+                    resolved_model = _pick_model_name(client, session.model, backup_slot.default_model)
+                    new_chat = client.start_chat(model=resolved_model) if resolved_model else client.start_chat()
+                    session.account_name = backup_slot.name
+                    session.chat = new_chat
+                    session.model = resolved_model or "default"
+
+                retry_prompt = prompt
+                if session.turns > 0:
+                    retry_prompt = (
+                        f"[System note: Session {session.session_id} (workspace: {session.workspace_dir}) "
+                        f"failed over to a fresh chat on backup account after {session.turns} prior turn(s). "
+                        f"Continue seamlessly with the request below.]\n\n{prompt}"
+                    )
+
+                resp = await asyncio.wait_for(
+                    session.chat.send_message(retry_prompt, files=files, thinking_level=thinking_level),
+                    timeout=timeout,
+                )
+                backup_slot.success_count += 1
+                backup_slot.last_used_at = time.time()
+                backup_slot.last_error = None
+                session.turns += 1
+                self.save_session(session.session_id)
+                return (resp, session, True)
+            except Exception as backup_exc:
+                b_cat, b_cd, b_reset = _classify_error(backup_exc)
+                backup_slot.error_count += 1
+                backup_slot.last_error = f"{b_cat}: {backup_exc}"
+                backup_slot.cooldown_until = time.time() + b_cd
+                if b_reset:
+                    backup_slot.initialized = False
+                    backup_slot.client = None
+                raise RuntimeError(
+                    f"Gemini Web send failed on primary account {failed_account!r} ({category}: {primary_exc}) "
+                    f"and failover account {backup_slot.name!r} ({b_cat}: {backup_exc})."
+                ) from backup_exc
+
+    def close_session(self, session_id: str) -> bool:
+        removed_active = self.sessions.pop(session_id, None) is not None
+        removed_persisted = self._persisted_sessions.pop(session_id, None) is not None
+        if removed_persisted:
+            self._write_persisted_sessions()
+        return removed_active or removed_persisted
+
+    def mark_account_cooldown(self, account_name: str, reason: str, seconds: int = 300) -> None:
+        for slot in self.slots:
+            if slot.name == account_name:
+                slot.cooldown_until = time.time() + seconds
+                slot.last_error = reason
+                break
+
+    def status_summary(self) -> dict[str, Any]:
+        now = time.time()
+        return {
+            "accounts_file": str(self.accounts_path),
+            "sessions_file": str(self.sessions_path),
+            "accounts": [
+                {
+                    "name": s.name,
+                    "authuser": s.authuser,
+                    "default_model": s.default_model,
+                    "enabled": s.enabled,
+                    "initialized": s.initialized,
+                    "available_models": s.available_models,
+                    "cooling_down_seconds": max(0, int(s.cooldown_until - now)),
+                    "last_error": s.last_error,
+                    "success_count": s.success_count,
+                    "error_count": s.error_count,
+                    "last_used_at": s.last_used_at,
+                }
+                for s in self.slots
+            ],
+            "active_sessions": [
+                {
+                    "session_id": sess.session_id,
+                    "account": sess.account_name,
+                    "model": sess.model,
+                    "workspace_dir": sess.workspace_dir,
+                    "turns": sess.turns,
+                }
+                for sess in self.sessions.values()
+            ],
+            "persisted_sessions": [
+                {
+                    "session_id": rec.get("session_id", sid),
+                    "account": rec.get("account_name"),
+                    "model": rec.get("model"),
+                    "workspace_dir": rec.get("workspace_dir"),
+                    "turns": rec.get("turns", 0),
+                    "created_at": rec.get("created_at"),
+                    "updated_at": rec.get("updated_at"),
+                }
+                for sid, rec in self._persisted_sessions.items()
+                if sid not in self.sessions
+            ],
+        }
