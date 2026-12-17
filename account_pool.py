@@ -22,6 +22,16 @@ from backend_base import (
     TransientBackendError,
 )
 from gemini_dom import is_valid_chat_url
+from ingest import (
+    AttachmentSpec,
+    IngestLimits,
+    IngestStage,
+    IngestWorkspace,
+    plan_ingest,
+    split_part_in_half,
+    strip_receipts_header,
+    verify_receipts,
+)
 
 DEFAULT_ACCOUNTS_PATH = Path(__file__).parent / "accounts.json"
 DEFAULT_SESSIONS_PATH = Path(__file__).parent / "sessions.json"
@@ -159,6 +169,7 @@ class NeonSession:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     turns: int = 0
+    ingest_ledger: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class AccountPool:
@@ -210,6 +221,7 @@ class AccountPool:
             "chat_url",
             "chat_id",
             "chat_metadata",
+            "ingest_ledger",
         }
         for sid, rec in entries.items():
             if not isinstance(sid, str) or not isinstance(rec, dict):
@@ -250,6 +262,8 @@ class AccountPool:
             for k in ("transport", "chat_url", "chat_id", "chat_metadata"):
                 if k in persisted:
                     rec[k] = persisted[k]
+        if session.ingest_ledger:
+            rec["ingest_ledger"] = session.ingest_ledger
         self._persisted_sessions[session_id] = rec
         self._write_persisted_sessions()
 
@@ -511,6 +525,8 @@ class AccountPool:
             saved_model = str(rec.get("model") or slot.default_model)
             chat = await backend.restore_chat(saved_model, rec)
 
+            raw_ledger = rec.get("ingest_ledger")
+            ledger = dict(raw_ledger) if isinstance(raw_ledger, dict) else {}
             session = NeonSession(
                 session_id=session_id,
                 account_name=slot.name,
@@ -521,6 +537,7 @@ class AccountPool:
                 created_at=float(rec.get("created_at") or time.time()),
                 updated_at=float(rec.get("updated_at") or time.time()),
                 turns=int(rec.get("turns") or 0),
+                ingest_ledger=ledger,
             )
             self.sessions[session_id] = session
             return session
@@ -566,6 +583,7 @@ class AccountPool:
                 async with self._lock:
                     backend = await self._ensure_backend(primary_slot)
                     session.chat = await backend.new_chat(session.model)
+                    session.ingest_ledger.clear()
                 note_prompt = (
                     f"[System note: Prior chat URL for session {session.session_id} was unavailable; "
                     f"started a fresh chat on the same account.]\n\n{prompt}"
@@ -618,6 +636,7 @@ class AccountPool:
                     session.chat = new_chat
                     session.model = new_chat.model
                     session.transport = backend.transport
+                    session.ingest_ledger.clear()
 
                 retry_prompt = prompt
                 if session.turns > 0:
@@ -650,6 +669,230 @@ class AccountPool:
                     f"Gemini Web send failed on primary account {failed_account!r} ({category}: {primary_exc}) "
                     f"and failover account {backup_slot.name!r} ({b_cat}: {backup_exc})."
                 ) from backup_exc
+
+    async def send_staged(
+        self,
+        session_id: str,
+        prompt: str,
+        *,
+        attachments: list[AttachmentSpec] | None = None,
+        thinking_level: str | None = None,
+        timeout: float = 300.0,
+        ingest_mode: str = "auto",
+        max_ingest_mb: float = 2.5,
+    ) -> tuple[Reply, NeonSession, bool]:
+        """Plan and execute single-stage or multi-stage receipt-verified ingestion with all-or-nothing failover."""
+        session = await self.get_or_restore_session(session_id)
+        if not self.supports_native_uploads(session.session_id):
+            raw_files = [spec.path for spec in (attachments or [])] or None
+            return await self.send_with_failover(
+                session.session_id,
+                prompt,
+                files=raw_files,
+                thinking_level=thinking_level,
+                timeout=timeout,
+            )
+
+        limits = IngestLimits(
+            max_total_ingest_bytes=max(500_000, int(max_ingest_mb * 1_000_000)),
+        )
+        mode_norm = ingest_mode if ingest_mode in ("auto", "full", "compact", "outline") else "auto"
+
+        async def _execute_plan_on_current_chat(
+            workspace: IngestWorkspace,
+            cur_prompt: str,
+            cur_ledger: dict[str, dict[str, Any]],
+        ) -> tuple[Reply, dict[str, Any], dict[str, dict[str, Any]]]:
+            plan = plan_ingest(
+                prompt=cur_prompt,
+                attachments=attachments,
+                workspace=workspace,
+                limits=limits,
+                ledger=cur_ledger,
+                ingest_mode=mode_norm,  # type: ignore[arg-type]
+            )
+            all_expected: list[str] = []
+            all_missing: list[str] = []
+            adaptive_retries = 0
+            final_reply: Reply | None = None
+
+            async def _send_one_stage(stage: IngestStage) -> Reply:
+                stage_thinking = "low" if not stage.is_final else thinking_level
+                send_kwargs: dict[str, Any] = {
+                    "files": stage.files or None,
+                    "thinking_level": stage_thinking,
+                    "timeout": timeout,
+                }
+                if stage.preferred_model is not None and session.transport == "browser":
+                    send_kwargs["model_override"] = stage.preferred_model
+                try:
+                    return await session.chat.send(stage.prompt, **send_kwargs)
+                except TransientBackendError as exc:
+                    if not exc.submitted:
+                        await asyncio.sleep(1.5)
+                        return await session.chat.send(stage.prompt, **send_kwargs)
+                    raise
+
+            for stage in plan.stages:
+                reply = await _send_one_stage(stage)
+                session.turns += 1
+                self.save_session(session.session_id)
+
+                if stage.expected_receipts:
+                    all_expected.extend(stage.expected_receipts)
+                    ok, _, missing = verify_receipts(reply.text, stage.expected_receipts)
+                    if not ok:
+                        if not stage.is_final:
+                            # Adaptive recovery: split truncated part(s) in half and re-send once
+                            missing_set = set(missing)
+                            to_split = [p for p in stage.parts if p.receipt.upper() in missing_set]
+                            recovery_parts = []
+                            for mp in to_split:
+                                recovery_parts.extend(split_part_in_half(mp, workspace.root))
+                            if recovery_parts and len(recovery_parts) <= limits.max_files_per_turn:
+                                adaptive_retries += 1
+                                rec_codes = [rp.receipt for rp in recovery_parts]
+                                rec_stage = IngestStage(
+                                    stage_index=stage.stage_index,
+                                    total_stages=stage.total_stages,
+                                    prompt=(
+                                        "Some parts from the previous batch appeared truncated. "
+                                        "Ingest these smaller replacement parts into context. "
+                                        f"Reply ONLY with: ACK_RECOVERY {' '.join(rec_codes)}"
+                                    ),
+                                    files=[rp.path for rp in recovery_parts],
+                                    parts=recovery_parts,
+                                    is_final=False,
+                                    preferred_model=stage.preferred_model,
+                                    expected_receipts=rec_codes,
+                                )
+                                rec_reply = await _send_one_stage(rec_stage)
+                                session.turns += 1
+                                self.save_session(session.session_id)
+                                rec_ok, _, rec_missing = verify_receipts(rec_reply.text, rec_codes)
+                                if not rec_ok:
+                                    all_missing.extend(rec_missing)
+                                    plan.warnings.append(
+                                        f"Stage {stage.stage_index}: adaptive split still missing receipts {rec_missing}"
+                                    )
+                            else:
+                                all_missing.extend(missing)
+                                plan.warnings.append(
+                                    f"Stage {stage.stage_index}: missing receipts {missing} (possible truncation)"
+                                )
+                        else:
+                            all_missing.extend(missing)
+                            plan.warnings.append(
+                                f"Final stage: missing receipts {missing} (possible truncation or omitted RECEIPTS line)"
+                            )
+
+                if stage.is_final:
+                    reply.text = strip_receipts_header(reply.text)
+                    final_reply = reply
+
+            assert final_reply is not None
+            ingest_report = plan.summary_dict()
+            ingest_report["receipts_expected"] = len(all_expected)
+            ingest_report["receipts_verified"] = (len(all_missing) == 0) if all_expected else None
+            if all_missing:
+                ingest_report["missing_receipts"] = all_missing
+            if adaptive_retries:
+                ingest_report["adaptive_retries"] = adaptive_retries
+            final_reply.meta = dict(final_reply.meta or {})
+            final_reply.meta["ingest"] = ingest_report
+            return (final_reply, ingest_report, plan.new_ledger_entries)
+
+        primary_slot = self._get_slot(session.account_name)
+        with IngestWorkspace() as ws:
+            try:
+                try:
+                    resp, _, new_entries = await _execute_plan_on_current_chat(
+                        ws, prompt, dict(session.ingest_ledger)
+                    )
+                except ChatGoneError:
+                    if primary_slot is None:
+                        raise
+                    async with self._lock:
+                        backend = await self._ensure_backend(primary_slot)
+                        session.chat = await backend.new_chat(session.model)
+                        session.ingest_ledger.clear()
+                    note_prompt = (
+                        f"[System note: Prior chat URL for session {session.session_id} was unavailable; "
+                        f"started a fresh chat on the same account.]\n\n{prompt}"
+                    )
+                    resp, _, new_entries = await _execute_plan_on_current_chat(ws, note_prompt, {})
+
+                if primary_slot is not None:
+                    primary_slot.success_count += 1
+                    primary_slot.last_used_at = time.time()
+                    primary_slot.last_error = None
+                session.ingest_ledger.update(new_entries)
+                self.save_session(session.session_id)
+                return (resp, session, False)
+
+            except Exception as primary_exc:
+                category, cooldown_sec, reset_backend = _classify_error(primary_exc)
+                failed_account = session.account_name
+                if primary_slot is not None:
+                    primary_slot.error_count += 1
+                    primary_slot.last_error = f"{category}: {primary_exc}"
+                    primary_slot.cooldown_until = time.time() + cooldown_sec
+                    if reset_backend:
+                        await self._reset_backend(primary_slot)
+
+                if isinstance(primary_exc, TransientBackendError) and primary_exc.submitted:
+                    raise RuntimeError(
+                        f"Gemini Web turn on account {failed_account!r} failed after submit ({primary_exc}); "
+                        "not resubmitting to avoid duplicate prompts."
+                    ) from primary_exc
+
+                now = time.time()
+                backups = [
+                    s
+                    for s in self.slots
+                    if s.enabled and s.name != failed_account and s.cooldown_until <= now
+                ]
+                if not backups:
+                    raise RuntimeError(
+                        f"Gemini Web staged send failed on account {failed_account!r} ({category}: {primary_exc}) "
+                        "and no healthy backup account is available."
+                    ) from primary_exc
+
+                backup_slot = backups[0]
+                try:
+                    async with self._lock:
+                        backend = await self._ensure_backend(backup_slot)
+                        new_chat = await backend.new_chat(session.model)
+                        session.account_name = backup_slot.name
+                        session.chat = new_chat
+                        session.model = new_chat.model
+                        session.transport = backend.transport
+                        session.ingest_ledger.clear()
+
+                    retry_prompt = prompt
+                    if session.turns > 0:
+                        retry_prompt = (
+                            f"[System note: Session {session.session_id} (workspace: {session.workspace_dir}) "
+                            f"failed over to a fresh chat on backup account; all attachments are re-uploaded cleanly.]\n\n{prompt}"
+                        )
+                    resp, _, new_entries = await _execute_plan_on_current_chat(ws, retry_prompt, {})
+                    backup_slot.success_count += 1
+                    backup_slot.last_used_at = time.time()
+                    backup_slot.last_error = None
+                    session.ingest_ledger.update(new_entries)
+                    self.save_session(session.session_id)
+                    return (resp, session, True)
+                except Exception as backup_exc:
+                    b_cat, b_cd, b_reset = _classify_error(backup_exc)
+                    backup_slot.error_count += 1
+                    backup_slot.last_error = f"{b_cat}: {backup_exc}"
+                    backup_slot.cooldown_until = time.time() + b_cd
+                    if b_reset:
+                        await self._reset_backend(backup_slot)
+                    raise RuntimeError(
+                        f"Gemini Web staged send failed on primary account {failed_account!r} ({category}: {primary_exc}) "
+                        f"and failover account {backup_slot.name!r} ({b_cat}: {backup_exc})."
+                    ) from backup_exc
 
     def close_session(self, session_id: str) -> bool:
         removed_active = self.sessions.pop(session_id, None) is not None

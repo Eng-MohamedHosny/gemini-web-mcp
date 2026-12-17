@@ -342,18 +342,18 @@ def grep_workspace(
             if fpath.suffix.lower() in BINARY_EXTENSIONS:
                 continue
             try:
-                if fpath.stat().st_size > 512_000:
+                if fpath.stat().st_size > 20_000_000:
                     continue
-                text = fpath.read_text(encoding="utf-8", errors="ignore")
+                rel = fpath.relative_to(root).as_posix()
+                with fpath.open("r", encoding="utf-8", errors="ignore") as fh:
+                    for lineno, line in enumerate(fh, 1):
+                        if rx.search(line):
+                            matches.append(f"{rel}:{lineno}: {line.strip()[:200]}")
+                            if len(matches) >= max_matches:
+                                matches.append(f"... [truncated at {max_matches} matches]")
+                                return "\n".join(matches)
             except OSError:
                 continue
-            rel = fpath.relative_to(root).as_posix()
-            for lineno, line in enumerate(text.splitlines(), 1):
-                if rx.search(line):
-                    matches.append(f"{rel}:{lineno}: {line.strip()[:200]}")
-                    if len(matches) >= max_matches:
-                        matches.append(f"... [truncated at {max_matches} matches]")
-                        return "\n".join(matches)
     if not matches:
         return f"[no matches for {pattern!r}]"
     return "\n".join(matches)

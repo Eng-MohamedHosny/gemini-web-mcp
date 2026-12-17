@@ -35,12 +35,14 @@ flowchart LR
   - **Zero OS Clipboard Interference:** Enters prompts via synthetic `ClipboardEvent('paste')` and captures clean Markdown (preserving fenced ```` ```neon-request ```` blocks and excluding thinking panels) by intercepting Gemini's Copy button inside page JS.
   - **Idempotent Post-Submit Recovery:** Never double-submits a prompt; if a turn interrupts after submit, it reloads the chat URL once and harvests the finished answer.
   - **Cross-Process Profile Lock (`profile_lock.py`):** Uses non-blocking OS locks (`profiles/<name>.mcp.lock`) so multiple MCP hosts fail fast (<100ms) instead of hanging on a busy Chrome profile, plus clean `MCPServer` lifespan shutdown with zero leaked `chrome.exe` processes.
-- **Native Multi-MB File Uploads + Smart Auto-Attach:**
+- **Receipt-Verified Multi-MB Ingestion (`ingest.py` + `account_pool.py`):**
   - Small files and explicit line ranges (`path/to/file.py:100-220`) are inlined with exact line numbers.
-  - Whole files larger than **12 KB** (~300 lines) are **automatically uploaded natively via Chrome's file chooser** (alongside a compact **Symbol Outline** with exact line numbers) so huge files never clutter or truncate the chat.
-  - Prompts exceeding **12,000 characters** are automatically offloaded as a temporary `.txt` attachment.
+  - Whole files larger than **12 KB** are uploaded natively via Chrome's file chooser. Files above **320 KB** (under Gemini Web's observed ~393 KB per-file truncation limit) are **automatically chunked on clean line boundaries** with `N|` absolute line numbers, CSV header repetition, UTF-8 byte-safe mega-line splitting, and per-part **receipt verification** (with automatic adaptive half-split recovery if a receipt is missed).
+  - Multiple small text attachments are **auto-bundled** into a single structured `.txt` attachment to stay under Gemini Web's 10-file/turn cap; larger multi-file workloads stage across turns (using Hydrogen for fast ACK batches and Neon for the final task) with all-or-nothing failover.
+  - **1M-Token Context Protection & Session Ledger:** Safe raw budget (`2.5 MB` default, configurable via `max_ingest_mb` / `ingest_mode`) applies needle-preserving **log compaction** to massive logs above budget (never touching tabular CSV/TSV), while a per-session SHA-256 **ingest ledger** skips re-uploading unchanged files on `neon_followup`.
+  - Prompts exceeding **12,000 characters** are automatically offloaded (and chunked if needed) via the same ingest pipeline.
 - **Autonomous Workspace Exploration (`neon-request` protocol):**
-  - `need_files`, `attach_files`, `glob`, `grep`, `git_diff`, `git_log`, `git_show`.
+  - `need_files`, `attach_files`, `glob`, `grep` (streaming up to **20 MB** per file), `git_diff`, `git_log`, `git_show`.
 - **Multi-Account Pool & Automatic Failover (`account_pool.py`):**
   - Configure multiple Google accounts in `accounts.json`.
   - Typed error classification (`QuotaBackendError` → 600s cooldown, `AuthBackendError` → 1800s cooldown + clean backend reset, `ProfileLockedError` → fast 30s failover, `ChatGoneError` → fresh chat on same account).

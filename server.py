@@ -20,8 +20,8 @@ os.environ["NODE_PATH"] = (
 from mcp.server.mcpserver import MCPServer
 
 from account_pool import AccountPool
+from ingest import AttachmentSpec, sweep_stale_ingest_dirs
 from workspace_context import (
-    MAX_ATTACHMENTS_PER_TURN,
     build_tree,
     fulfill_neon_request_with_attachments,
     get_git_context,
@@ -47,7 +47,7 @@ If you need to inspect more files, search the codebase, or view git history/diff
   "git_show": ["HEAD"]
 }
 ```
-Note: Large whole files (>12KB without a line range) are uploaded natively as attachments on the browser transport (along with a symbol outline), or summarized as an outline on API transport. Request exact slices via `need_files: ["path.py:START-END"]` when you only need a section.
+Note: Large whole files (>12KB without a line range) are uploaded natively on the browser transport. Files exceeding ~320KB are automatically split on clean line boundaries into numbered parts (`# [PART k/N of path | lines A-B ...]`) with `N|` absolute line prefixes and receipt codes at the end of each part (and staged across multiple turns if needed), so you see the full file without truncation. Multiple small text attachments may be packed into a single bundle file. Always cite exact `path:line` using the `N|` line numbers. Request slices via `need_files: ["path.py:START-END"]` or `grep` when you only need a section.
 The local bridge will gather those read-only resources from the user's workspace and reply immediately in this same session.
 Do NOT invent file contents or line numbers you haven't seen.
 Once you have enough context, respond WITHOUT any ```neon-request``` block and give a crisp, concrete, step-by-step plan (exact files, exact changes, edge cases, and verification commands) so Hydrogen can execute cleanly."""
@@ -57,6 +57,7 @@ pool = AccountPool()
 
 @asynccontextmanager
 async def _lifespan(_server: Any):
+    sweep_stale_ingest_dirs()
     try:
         yield {}
     finally:
@@ -68,7 +69,11 @@ mcp = MCPServer(
     instructions=(
         "Use neon_plan to delegate deep planning/architecture to Gemini Web (Neon) with "
         "autonomous read-only workspace access, then execute the plan with your native tools, "
-        "and use neon_followup to send diffs or errors back to the same Neon session."
+        "and use neon_followup to send diffs or errors back to the same Neon session. "
+        "BEST PRACTICE FOR SPEED & REASONING QUALITY: On neon_plan, keep include_tree=True and pass "
+        "only the 1-3 files directly tied to the task (do NOT bulk-attach the entire repository upfront). "
+        "Let Neon pull any additional files, line slices, or grep results on demand via its autonomous explore loop. "
+        "Large files (>320KB) are automatically chunked with receipt verification (and deduplicated across follow-ups via session ledger)."
     ),
     lifespan=_lifespan,
 )
@@ -79,31 +84,37 @@ def _prepare_files_and_attachments(
     files: list[str] | None,
     attach_files: list[str] | None,
     *,
-    max_files: int = 12,
+    max_files: int = 24,
     auto_attach_large: bool = True,
-) -> tuple[list[str], list[Path] | None]:
-    """Prepare prompt sections and native attachments, optionally auto-attaching large whole files."""
+) -> tuple[list[str], list[AttachmentSpec] | None]:
+    """Prepare prompt sections and AttachmentSpecs (chunking/bundling/staging handled by ingest.py)."""
     sections: list[str] = []
-    attachments: list[Path] = []
+    attachments: list[AttachmentSpec] = []
     seen: set[Path] = set()
+    root = Path(workspace_dir).resolve()
 
-    def _add(p: Path) -> bool:
-        if p in seen:
+    def _add(p: Path, rel_hint: str | None = None) -> bool:
+        rp = p.resolve()
+        if rp in seen:
             return True
-        if len(attachments) >= MAX_ATTACHMENTS_PER_TURN:
+        if len(attachments) >= 40:
             return False
-        seen.add(p)
-        attachments.append(p)
+        seen.add(rp)
+        try:
+            rel = rel_hint or rp.relative_to(root).as_posix()
+        except ValueError:
+            rel = rp.name
+        attachments.append(AttachmentSpec(path=rp, rel_path=rel))
         return True
 
-    for rel in (attach_files or [])[:8]:
+    for rel in (attach_files or [])[:30]:
         try:
             p = resolve_jailed_path(workspace_dir, rel)
         except ValueError as e:
             sections.append(f"=== attach {rel} ===\n[rejected: {e}]")
             continue
         if p.is_file():
-            _add(p)
+            _add(p, rel)
 
     for fspec in (files or [])[:max_files]:
         section, attach_path = prepare_workspace_file(
@@ -124,7 +135,9 @@ async def _run_explore_loop(
     initial_prompt: str,
     thinking_level: str | None,
     max_explore_rounds: int,
-    attachments: list[Path] | None = None,
+    attachments: list[AttachmentSpec] | None = None,
+    ingest_mode: str = "auto",
+    max_ingest_mb: float = 2.5,
 ) -> dict[str, Any]:
     session = await pool.get_or_restore_session(session_id)
     prompt = initial_prompt
@@ -139,19 +152,17 @@ async def _run_explore_loop(
     rounds = max(0, min(int(max_explore_rounds), 5))
     for round_idx in range(rounds + 1):
         if files_to_send:
-            root = Path(session.workspace_dir).resolve()
-            for p in files_to_send:
-                try:
-                    attached_history.append(p.resolve().relative_to(root).as_posix())
-                except ValueError:
-                    attached_history.append(p.name)
+            for spec in files_to_send:
+                attached_history.append(spec.rel_path)
 
-        resp, session, switched = await pool.send_with_failover(
+        resp, session, switched = await pool.send_staged(
             session.session_id,
             prompt,
-            files=files_to_send,
+            attachments=files_to_send,
             thinking_level=thinking_level,
             timeout=300.0,
+            ingest_mode=ingest_mode,
+            max_ingest_mb=max_ingest_mb,
         )
         if switched:
             failover_switched = True
@@ -172,7 +183,19 @@ async def _run_explore_loop(
             req,
             auto_attach_large=auto_attach,
         )
-        files_to_send = round_attachments or None
+        if round_attachments:
+            root = Path(session.workspace_dir).resolve()
+            specs: list[AttachmentSpec] = []
+            for rp in round_attachments:
+                resolved = rp.resolve()
+                try:
+                    rel = resolved.relative_to(root).as_posix()
+                except ValueError:
+                    rel = resolved.name
+                specs.append(AttachmentSpec(path=resolved, rel_path=rel))
+            files_to_send = specs
+        else:
+            files_to_send = None
 
     return {
         "session_id": session.session_id,
@@ -182,6 +205,7 @@ async def _run_explore_loop(
         "turns": session.turns,
         "failover_switched": failover_switched,
         "attached_files": attached_history,
+        "ingest": last_meta.get("ingest"),
         "explore_rounds": explore_log,
         "extraction": last_meta.get("extraction"),
         "chat_url": last_meta.get("chat_url"),
@@ -215,20 +239,24 @@ async def neon_plan(
     max_explore_rounds: int = 3,
     attach_files: list[str] | None = None,
     account_name: str | None = None,
+    ingest_mode: str = "auto",
+    max_ingest_mb: float = 2.5,
 ) -> str:
     """Start a Gemini Web (Neon) planning session with autonomous read-only workspace access.
 
     Args:
         task: Clear description of what needs to be planned, architected, or debugged.
         workspace_dir: Absolute path to the project root (strictly folder-jailed).
-        files: Optional list of relative paths (supports 'path.py:10-120') to include upfront.
-        include_tree: Include a compact directory tree of workspace_dir.
+        files: Optional list of relative paths (supports 'path.py:10-120') to include upfront. Best practice: pass only the 1-3 key files directly related to the task and let Neon fetch the rest on demand via grep/need_files.
+        include_tree: Include a compact directory tree of workspace_dir (recommended True so Neon can explore autonomously).
         include_git_status: Include git status summary.
         model: Target Gemini Web model name/slug (e.g. 'neon', 'hydrogen', 'auto').
         thinking_level: 'low', 'medium', or 'high' (default 'medium').
         max_explore_rounds: How many autonomous file/grep fetch rounds Neon may take (0-5).
-        attach_files: Optional relative paths to images/PDFs/files to upload natively to Gemini Web.
+        attach_files: Optional relative paths to images/PDFs/logs/files to upload natively (auto-chunked with receipts if >320KB). Avoid bulk-attaching the whole repo upfront; attach only files Neon actually needs in full.
         account_name: Optional specific account name from accounts.json.
+        ingest_mode: 'auto' (full chunked up to max_ingest_mb, needle-preserving log compaction above), 'full', 'compact', or 'outline'.
+        max_ingest_mb: Safe raw uncompacted MB budget before auto-compacting huge logs (default 2.5 MB ≈ 700k tokens).
     """
     session = await pool.create_session(
         workspace_dir=workspace_dir,
@@ -241,12 +269,12 @@ async def neon_plan(
         sections.append(f"=== WORKSPACE TREE ===\n{build_tree(session.workspace_dir)}")
     if include_git_status:
         sections.append(get_git_context(session.workspace_dir, include_diff=False))
-    auto_attach = pool.supports_native_uploads(session.session_id)
+    auto_attach = pool.supports_native_uploads(session.session_id) and ingest_mode != "outline"
     file_sections, attachments = _prepare_files_and_attachments(
         session.workspace_dir,
         files,
         attach_files,
-        max_files=12,
+        max_files=24,
         auto_attach_large=auto_attach,
     )
     sections.extend(file_sections)
@@ -256,6 +284,8 @@ async def neon_plan(
         thinking_level=thinking_level,
         max_explore_rounds=max_explore_rounds,
         attachments=attachments,
+        ingest_mode=ingest_mode,
+        max_ingest_mb=max_ingest_mb,
     )
     return json.dumps(result, indent=2, ensure_ascii=False)
 
@@ -269,18 +299,20 @@ async def neon_followup(
     thinking_level: str | None = "medium",
     max_explore_rounds: int = 2,
     attach_files: list[str] | None = None,
+    ingest_mode: str = "auto",
+    max_ingest_mb: float = 2.5,
 ) -> str:
     """Continue an existing (or persisted) Neon planning session (e.g., send errors, test output, or git diff for review)."""
     session = await pool.get_or_restore_session(session_id)
     sections: list[str] = [message]
     if include_git_diff:
         sections.append(get_git_context(session.workspace_dir, include_diff=True))
-    auto_attach = pool.supports_native_uploads(session.session_id)
+    auto_attach = pool.supports_native_uploads(session.session_id) and ingest_mode != "outline"
     file_sections, attachments = _prepare_files_and_attachments(
         session.workspace_dir,
         files,
         attach_files,
-        max_files=10,
+        max_files=20,
         auto_attach_large=auto_attach,
     )
     sections.extend(file_sections)
@@ -290,6 +322,8 @@ async def neon_followup(
         thinking_level=thinking_level,
         max_explore_rounds=max_explore_rounds,
         attachments=attachments,
+        ingest_mode=ingest_mode,
+        max_ingest_mb=max_ingest_mb,
     )
     return json.dumps(result, indent=2, ensure_ascii=False)
 

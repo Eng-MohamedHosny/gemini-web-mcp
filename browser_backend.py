@@ -34,6 +34,15 @@ from gemini_dom import (
 from profile_lock import ProfileLock, cleanup_orphan_chrome
 
 MAX_INLINE_PROMPT_CHARS = 12_000
+MAX_FILES_PER_TURN = 10
+_UPLOAD_ERROR_KEYWORDS = (
+    "could not be uploaded",
+    "only upload 10",
+    "too large",
+    "upload failed",
+    "unsupported file",
+    "file type not supported",
+)
 _CONSUMED_FAULTS: set[str] = set()
 
 
@@ -389,13 +398,15 @@ class BrowserChat:
         page: Any,
         thinking_level: str | None,
         selector_hits: dict[str, int],
+        *,
+        model_override: str | None = None,
     ) -> dict[str, Any]:
         info: dict[str, Any] = {"model_selected": None, "thinking_level": thinking_level or "default"}
         picker = await _resolve_locator(page, "mode_picker_btn", selector_hits)
         if await picker.count() == 0:
             return info
 
-        model_tokens = match_model_tokens(self.model)
+        model_tokens = match_model_tokens(model_override or self.model)
         thinking_tokens = match_thinking_tokens(thinking_level)
 
         async def _open_and_click(tokens: tuple[str, ...]) -> str | None:
@@ -445,15 +456,40 @@ class BrowserChat:
                 pass
         return info
 
+    async def _clear_composer_attachments(self, page: Any) -> None:
+        """Remove any leftover attachment chips in the composer (prevents duplicates on retry)."""
+        for _ in range(15):
+            btns = page.locator(
+                'input-area-v2 button[aria-label^="close " i], '
+                'mat-basic-chip:has(.gem-attachment-text) button, '
+                'uploader-file-preview button[aria-label*="Remove" i]'
+            )
+            cnt = await btns.count()
+            if cnt == 0:
+                break
+            try:
+                await btns.first.click(timeout=2_000)
+                await asyncio.sleep(0.2)
+            except Exception:
+                break
+
     async def _upload_files(
         self,
         page: Any,
         files: list[Path],
         selector_hits: dict[str, int],
     ) -> None:
-        resolved_files = [str(Path(f).resolve()) for f in files if Path(f).is_file()]
-        if not resolved_files:
+        resolved_paths = [Path(f).resolve() for f in files if Path(f).is_file()]
+        if not resolved_paths:
             return
+        if len(resolved_paths) > MAX_FILES_PER_TURN:
+            raise ValueError(
+                f"Cannot upload {len(resolved_paths)} files in a single Gemini Web message (max {MAX_FILES_PER_TURN})."
+            )
+
+        resolved_files = [str(p) for p in resolved_paths]
+        total_mb = sum(p.stat().st_size for p in resolved_paths) / (1024.0 * 1024.0)
+        upload_timeout = min(240.0, max(45.0, 30.0 + 20.0 * total_mb))
 
         plus_btn = await _resolve_locator(page, "upload_trigger_btn", selector_hits)
         await plus_btn.click(timeout=8_000)
@@ -465,17 +501,56 @@ class BrowserChat:
         fc = await fc_info.value
         await fc.set_files(resolved_files)
 
-        # Wait for upload spinners to settle (up to 45s for multi-MB files)
-        deadline = time.monotonic() + 45.0
+        # Wait for upload spinners to settle AND verify attachment chip count / upload error toasts
+        expected_count = len(resolved_files)
+        deadline = time.monotonic() + upload_timeout
         await asyncio.sleep(1.0)
+        last_chips = 0
         while time.monotonic() < deadline:
-            spinners = await page.evaluate(
-                '() => document.querySelectorAll(\'mat-progress-spinner, [role="progressbar"], .upload-progress\').length'
+            status = await page.evaluate(
+                """() => {
+                    const isVis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+                    const inputArea = document.querySelector('input-area-v2, .input-area-container, fieldset') || document;
+                    const spinners = Array.from(inputArea.querySelectorAll('mat-progress-spinner, [role="progressbar"], .upload-progress')).filter(isVis).length;
+                    const chips = document.querySelectorAll('mat-basic-chip:has(.gem-attachment-text), uploader-file-preview').length;
+                    const toasts = Array.from(document.querySelectorAll('.mat-mdc-snack-bar-label, simple-snack-bar, [role="alert"]'))
+                        .filter(isVis)
+                        .map(el => (el.innerText || '').trim())
+                        .filter(Boolean);
+                    return { spinners, chips, toasts };
+                }"""
             )
-            if spinners == 0:
+            last_chips = int(status.get("chips", 0))
+            for toast in status.get("toasts") or []:
+                low = toast.lower()
+                if any(kw in low for kw in _UPLOAD_ERROR_KEYWORDS):
+                    raise TransientBackendError(f"Gemini Web upload error: {toast}", submitted=False)
+            if status.get("spinners", 0) == 0 and last_chips >= expected_count:
                 break
             await asyncio.sleep(0.4)
+
         await asyncio.sleep(0.4)
+        # Final check: if visible upload spinners in input area are still running or chips missing, fail pre-submit
+        final_status = await page.evaluate(
+            """() => {
+                const isVis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+                const inputArea = document.querySelector('input-area-v2, .input-area-container, fieldset') || document;
+                return {
+                    spinners: Array.from(inputArea.querySelectorAll('mat-progress-spinner, [role="progressbar"], .upload-progress')).filter(isVis).length,
+                    chips: document.querySelectorAll('mat-basic-chip:has(.gem-attachment-text), uploader-file-preview').length
+                };
+            }"""
+        )
+        if final_status.get("spinners", 0) > 0:
+            raise TransientBackendError(
+                f"File upload timed out after {upload_timeout:.0f}s ({final_status.get('chips', 0)}/{expected_count} chips ready).",
+                submitted=False,
+            )
+        if expected_count > 0 and final_status.get("chips", 0) > 0 and final_status.get("chips", 0) < expected_count:
+            raise TransientBackendError(
+                f"Incomplete upload: expected {expected_count} attachments, found {final_status.get('chips', 0)} chips.",
+                submitted=False,
+            )
 
     async def _fill_prompt(
         self,
@@ -572,6 +647,7 @@ class BrowserChat:
         files: list[Path] | None = None,
         thinking_level: str | None = None,
         timeout: float = 300.0,
+        model_override: str | None = None,
     ) -> Reply:
         _check_fault_injection(self._runtime.account_name, "pre")
 
@@ -579,15 +655,24 @@ class BrowserChat:
         send_files = list(files or [])
         send_prompt = prompt
 
-        # Offload large prompts (>12k chars) as a clean .txt attachment
+        # Offload large prompts (>12k chars) as a clean .txt attachment (fallback for direct callers outside ingest.py)
         if len(send_prompt) > MAX_INLINE_PROMPT_CHARS:
+            if len(send_files) >= MAX_FILES_PER_TURN:
+                raise ValueError(
+                    f"Cannot offload large prompt alongside {len(send_files)} files (max {MAX_FILES_PER_TURN}); use ingest planner."
+                )
             fd, tmp_name = tempfile.mkstemp(prefix="prompt_context_", suffix=".txt")
             os.close(fd)
             temp_offload = Path(tmp_name)
             temp_offload.write_text(send_prompt, encoding="utf-8")
-            send_files = send_files[:9] + [temp_offload]
+            send_files = send_files + [temp_offload]
             send_prompt = (
                 f"Read the entire attached {temp_offload.name} file carefully and follow every instruction inside it."
+            )
+
+        if len(send_files) > MAX_FILES_PER_TURN:
+            raise ValueError(
+                f"Too many attachments for a single turn ({len(send_files)} > {MAX_FILES_PER_TURN}); use staged ingestion."
             )
 
         selector_hits: dict[str, int] = {}
@@ -598,8 +683,14 @@ class BrowserChat:
                     page = await self._runtime.get_page()
                     await self._ensure_on_chat_page(page)
                     await self._dismiss_overlays(page)
+                    await self._clear_composer_attachments(page)
 
-                    picker_meta = await self._select_model_and_thinking(page, thinking_level, selector_hits)
+                    picker_meta = await self._select_model_and_thinking(
+                        page,
+                        thinking_level,
+                        selector_hits,
+                        model_override=model_override,
+                    )
 
                     if send_files:
                         await self._upload_files(page, send_files, selector_hits)
@@ -630,7 +721,7 @@ class BrowserChat:
                 try:
                     send_btn = await _resolve_locator(page, "send_btn", selector_hits)
                     if await send_btn.count() > 0 and not await send_btn.is_disabled():
-                        await send_btn.click(timeout=8_000)
+                        await send_btn.click(timeout=15_000, no_wait_after=True)
                     else:
                         editor = await _resolve_locator(page, "editor", selector_hits)
                         await editor.press("Enter")

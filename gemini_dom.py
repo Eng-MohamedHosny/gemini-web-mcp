@@ -57,6 +57,21 @@ SELECTORS: dict[str, list[str]] = {
         'button[aria-label*="نسخ"]',
         'button:has(mat-icon[fonticon="content_copy"])',
     ],
+    "attachment_chips": [
+        "mat-basic-chip:has(.gem-attachment-text)",
+        ".gem-attachment-text",
+        "uploader-file-preview",
+    ],
+    "attachment_remove_btn": [
+        "mat-basic-chip:has(.gem-attachment-text) button",
+        'button[aria-label^="close " i]',
+        'button[aria-label*="Remove file" i]',
+    ],
+    "upload_toast": [
+        ".mat-mdc-snack-bar-label",
+        "simple-snack-bar",
+        '[role="alert"]',
+    ],
 }
 
 # Canonical model aliases -> ordered match tokens (Latin first, then Arabic without harakat).
@@ -216,8 +231,10 @@ INIT_SCRIPT = r"""
       );
       const errText = errBanner && isVisible(errBanner) ? (errBanner.innerText || "").trim().slice(0, 300) : null;
       const canvas = !!document.querySelector("immersive-panel, code-immersive-panel");
+      const attachments = document.querySelectorAll("mat-basic-chip .gem-attachment-text, uploader-file-preview").length;
       return {
         url: location.href,
+        attachments,
         queries,
         responses: resps.length,
         generating: isVisible(stopBtn),
