@@ -1,4 +1,4 @@
-"""Multi-account Gemini Web cookie pool and chat session manager (PR #387 live web transport)."""
+"""Multi-account Gemini Web pool and session manager supporting Browser (primary) & API (opt-in) backends."""
 
 from __future__ import annotations
 
@@ -9,18 +9,19 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from gemini_webapi import GeminiClient
-
-try:
-    from gemini_webapi.exceptions import (
-        AuthError,
-        TemporarilyBlockedError,
-        UsageLimitExceededError,
-    )
-except ImportError:  # pragma: no cover - defensive fallback
-    AuthError = TemporarilyBlockedError = UsageLimitExceededError = ()  # type: ignore[misc,assignment]
+from backend_base import (
+    AccountBackend,
+    AuthBackendError,
+    ChatGoneError,
+    ChatHandle,
+    ProfileLockedError,
+    QuotaBackendError,
+    Reply,
+    TransientBackendError,
+)
+from gemini_dom import is_valid_chat_url
 
 DEFAULT_ACCOUNTS_PATH = Path(__file__).parent / "accounts.json"
 DEFAULT_SESSIONS_PATH = Path(__file__).parent / "sessions.json"
@@ -47,30 +48,22 @@ _AUTH_ERROR_KEYWORDS = (
 
 
 def _classify_error(exc: Exception) -> tuple[str, int, bool]:
-    """Return (category, cooldown_seconds, reset_client) for a send/client error."""
-    msg = str(exc).lower()
-    if (
-        isinstance(exc, (UsageLimitExceededError, TemporarilyBlockedError))
-        or any(k in msg for k in _QUOTA_ERROR_KEYWORDS)
-    ):
+    """Return (category, cooldown_seconds, reset_backend) for a backend error."""
+    if isinstance(exc, QuotaBackendError):
         return ("quota", 600, False)
-    if (
-        isinstance(exc, AuthError)
-        or any(k in msg for k in _AUTH_ERROR_KEYWORDS)
-    ):
+    if isinstance(exc, AuthBackendError):
+        return ("auth", 1800, True)
+    if isinstance(exc, ProfileLockedError):
+        return ("locked", 30, False)
+    if isinstance(exc, TransientBackendError):
+        return ("transient", 60, False)
+
+    msg = str(exc).lower()
+    if any(k in msg for k in _QUOTA_ERROR_KEYWORDS):
+        return ("quota", 600, False)
+    if any(k in msg for k in _AUTH_ERROR_KEYWORDS):
         return ("auth", 1800, True)
     return ("error", 180, False)
-
-
-def _extract_serializable_metadata(chat: Any) -> list[Any] | dict[str, Any] | None:
-    """Extract JSON-serializable list/dict from chat.metadata if available."""
-    meta = getattr(chat, "metadata", None)
-    if not isinstance(meta, (list, dict)):
-        return None
-    try:
-        return json.loads(json.dumps(meta))
-    except (TypeError, ValueError):
-        return None
 
 
 def _parse_cookie_input(
@@ -97,7 +90,6 @@ def _parse_cookie_input(
     if cookie_header:
         s = cookie_header.strip()
         if s and not s.startswith("PASTE_"):
-            # Also support pasting Cookie-Editor JSON directly into cookie_header
             if s.startswith("[") or s.startswith("{"):
                 try:
                     parsed = json.loads(s)
@@ -138,12 +130,15 @@ def _parse_cookie_input(
 @dataclass
 class AccountSlot:
     name: str
-    cookies: dict[str, str] | str
+    cookies: dict[str, str] | str | None = None
+    transport: Literal["browser", "api"] = "browser"
+    profile_dir: Path | None = None
+    browser_opts: dict[str, Any] = field(default_factory=dict)
     authuser: int = 0
     default_model: str = "neon"
     proxy: str | None = None
     enabled: bool = True
-    client: GeminiClient | None = None
+    backend: AccountBackend | None = None
     initialized: bool = False
     available_models: list[str] = field(default_factory=list)
     cooldown_until: float = 0.0
@@ -159,45 +154,11 @@ class NeonSession:
     account_name: str
     workspace_dir: str
     model: str
-    chat: Any
+    chat: ChatHandle
+    transport: str = "browser"
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     turns: int = 0
-
-
-def _pick_model_name(client: GeminiClient, requested: str | None, fallback_default: str) -> str | None:
-    """Resolve requested model against live account models (supports 'neon', 'gemini-4-neon', etc.)."""
-    target = (requested or fallback_default or "").strip()
-    if not target or target.lower() in ("auto", "default", "unspecified"):
-        return None
-    try:
-        models = client.list_models()
-    except Exception:
-        return target
-
-    avail = [m for m in models if getattr(m, "is_available", True)]
-    t_low = target.lower()
-    # Exact match on model_name / slug / display_name / aliases
-    for m in avail:
-        names = [
-            (m.model_name or "").lower(),
-            (m.slug or "").lower(),
-            (m.display_name or "").lower(),
-            *[a.lower() for a in (m.aliases or [])],
-        ]
-        if t_low in names:
-            return m.model_name
-    # Substring match (e.g. 'neon' -> 'gemini-4-neon' or 'pro' -> pro model)
-    for m in avail:
-        hay = " ".join([
-            (m.model_name or "").lower(),
-            (m.slug or "").lower(),
-            (m.display_name or "").lower(),
-            *[a.lower() for a in (m.aliases or [])],
-        ])
-        if t_low in hay:
-            return m.model_name
-    return target
 
 
 class AccountPool:
@@ -242,15 +203,22 @@ class AccountPool:
             "account_name",
             "workspace_dir",
             "model",
+            "transport",
             "turns",
             "created_at",
             "updated_at",
+            "chat_url",
+            "chat_id",
             "chat_metadata",
         }
         for sid, rec in entries.items():
             if not isinstance(sid, str) or not isinstance(rec, dict):
                 continue
             sanitized = {k: v for k, v in rec.items() if k in allowed_keys}
+            # Validate chat_url from untrusted sessions.json
+            if sanitized.get("chat_url") and not is_valid_chat_url(sanitized["chat_url"]):
+                sanitized["chat_url"] = None
+                sanitized["chat_id"] = None
             sanitized.setdefault("session_id", sid)
             self._persisted_sessions[sid] = sanitized
 
@@ -267,16 +235,22 @@ class AccountPool:
             return
         now = time.time()
         session.updated_at = now
-        self._persisted_sessions[session_id] = {
+        rec: dict[str, Any] = {
             "session_id": session.session_id,
             "account_name": session.account_name,
             "workspace_dir": session.workspace_dir,
             "model": session.model,
+            "transport": session.transport,
             "turns": session.turns,
             "created_at": session.created_at,
             "updated_at": session.updated_at,
-            "chat_metadata": _extract_serializable_metadata(session.chat),
         }
+        persisted = session.chat.persist() if hasattr(session.chat, "persist") else {}
+        if isinstance(persisted, dict):
+            for k in ("transport", "chat_url", "chat_id", "chat_metadata"):
+                if k in persisted:
+                    rec[k] = persisted[k]
+        self._persisted_sessions[session_id] = rec
         self._write_persisted_sessions()
 
     def _get_slot(self, account_name: str) -> AccountSlot | None:
@@ -285,26 +259,73 @@ class AccountPool:
                 return slot
         return None
 
-    def reload_accounts(self) -> int:
+    def _resolve_profile_dir(self, name: str, item: dict[str, Any]) -> Path:
+        raw = item.get("profile_dir")
+        if raw:
+            p = Path(str(raw))
+            return p if p.is_absolute() else (self.accounts_path.parent / p)
+        # Prefer profiles/<name> next to accounts_path, fallback to project profiles/<name>
+        local = self.accounts_path.parent / "profiles" / name
+        if local.is_dir():
+            return local
+        proj = DEFAULT_ACCOUNTS_PATH.parent / "profiles" / name
+        if proj.is_dir():
+            return proj
+        return local
+
+    def _build_slots_from_disk(self) -> tuple[list[AccountSlot], list[AccountBackend]]:
+        env_override = (os.environ.get("GEMINI_WEB_TRANSPORT") or "").strip().lower()
+        existing_by_name = {s.name: s for s in self.slots}
         slots: list[AccountSlot] = []
+
         if self.accounts_path.is_file():
             raw = json.loads(self.accounts_path.read_text(encoding="utf-8"))
             for item in raw.get("accounts", []):
+                name = str(item.get("name") or f"account-{len(slots) + 1}")
                 cookies = _parse_cookie_input(
                     cookie_header=item.get("cookie_header"),
                     cookie_json_file=item.get("cookie_json_file"),
                     legacy_item=item,
                 )
-                if not cookies:
+                profile_dir = self._resolve_profile_dir(name, item)
+                if env_override in ("browser", "api"):
+                    transport: Literal["browser", "api"] = env_override  # type: ignore[assignment]
+                elif item.get("transport") in ("browser", "api"):
+                    transport = item["transport"]
+                else:
+                    transport = "browser" if profile_dir.is_dir() else "api"
+
+                if transport == "api" and not cookies:
                     continue
+
+                browser_opts = {
+                    "headless": item.get("headless", "new"),
+                    "channel": item.get("channel", "chrome"),
+                    "force_english_ui": item.get("force_english_ui", True),
+                }
+                prev = existing_by_name.get(name)
+                reuse_backend = (
+                    prev is not None
+                    and prev.backend is not None
+                    and prev.transport == transport
+                )
                 slots.append(
                     AccountSlot(
-                        name=str(item.get("name") or f"account-{len(slots) + 1}"),
+                        name=name,
                         cookies=cookies,
+                        transport=transport,
+                        profile_dir=profile_dir,
+                        browser_opts=browser_opts,
                         authuser=int(item.get("authuser", 0) or 0),
                         default_model=str(item.get("default_model") or "neon"),
                         proxy=item.get("proxy") or None,
                         enabled=bool(item.get("enabled", True)),
+                        backend=prev.backend if reuse_backend else None,
+                        initialized=prev.initialized if reuse_backend else False,
+                        available_models=list(prev.available_models) if reuse_backend else [],
+                        success_count=prev.success_count if prev else 0,
+                        error_count=prev.error_count if prev else 0,
+                        last_used_at=prev.last_used_at if prev else None,
                     )
                 )
 
@@ -317,52 +338,83 @@ class AccountPool:
                         AccountSlot(
                             name="env-account",
                             cookies=parsed,
+                            transport="api",
                             authuser=int(os.environ.get("GEMINI_WEB_AUTHUSER", "0") or 0),
                         )
                     )
 
+        kept_ids = {id(s.backend) for s in slots if s.backend is not None}
+        removed_backends = [
+            s.backend for s in self.slots if s.backend is not None and id(s.backend) not in kept_ids
+        ]
+        return slots, removed_backends
+
+    def reload_accounts(self) -> int:
+        slots, _removed = self._build_slots_from_disk()
         self.slots = slots
         return len(slots)
 
-    async def _ensure_client(self, slot: AccountSlot) -> GeminiClient:
-        if slot.client is not None and slot.initialized:
-            return slot.client
-        client = GeminiClient(
-            cookies=slot.cookies,
-            proxy=slot.proxy,
-            authuser=slot.authuser,
-            timezone="Africa/Cairo",
-        )
-        try:
-            await asyncio.wait_for(
-                client.init(
-                    timeout=35,
-                    auto_close=False,
-                    auto_refresh=True,
-                    verbose=False,
-                    authuser=slot.authuser,
-                ),
-                timeout=40,
-            )
-        except asyncio.TimeoutError as exc:
+    async def areload_accounts(self) -> int:
+        async with self._lock:
+            slots, removed_backends = self._build_slots_from_disk()
+            self.slots = slots
+        if removed_backends:
+            await asyncio.gather(*(b.aclose() for b in removed_backends), return_exceptions=True)
+        return len(self.slots)
+
+    async def _reset_backend(self, slot: AccountSlot) -> None:
+        backend = slot.backend
+        slot.backend = None
+        slot.initialized = False
+        if backend is not None:
             try:
-                await client.close()
+                await asyncio.wait_for(backend.aclose(), timeout=8.0)
             except Exception:
                 pass
-            raise RuntimeError("Gemini Web init timed out (cookies expired or rejected).") from exc
 
-        slot.client = client
+    async def _ensure_backend(self, slot: AccountSlot) -> AccountBackend:
+        if slot.backend is not None and slot.initialized:
+            return slot.backend
+
+        if slot.backend is None:
+            if slot.transport == "browser":
+                from browser_backend import BrowserBackend
+
+                profile_dir = slot.profile_dir or (self.accounts_path.parent / "profiles" / slot.name)
+                slot.backend = BrowserBackend(
+                    name=slot.name,
+                    profile_dir=profile_dir,
+                    authuser=slot.authuser,
+                    default_model=slot.default_model,
+                    browser_opts=slot.browser_opts,
+                )
+            else:
+                from api_backend import ApiBackend
+
+                slot.backend = ApiBackend(
+                    name=slot.name,
+                    cookies=slot.cookies,
+                    authuser=slot.authuser,
+                    default_model=slot.default_model,
+                    proxy=slot.proxy,
+                    accounts_path=self.accounts_path,
+                    profile_dir=slot.profile_dir,
+                )
+
+        await slot.backend.ensure_ready()
         slot.initialized = True
         slot.last_error = None
-        try:
-            slot.available_models = [
-                f"{m.model_name} ({m.display_name})"
-                for m in client.list_models()
-                if getattr(m, "is_available", True)
-            ]
-        except Exception:
-            slot.available_models = []
-        return client
+        slot.available_models = slot.backend.available_models()
+        return slot.backend
+
+    def supports_native_uploads(self, session_id: str) -> bool:
+        sess = self.sessions.get(session_id)
+        if sess is None:
+            return False
+        slot = self._get_slot(sess.account_name)
+        if slot is not None and slot.backend is not None:
+            return bool(slot.backend.supports_native_uploads)
+        return sess.transport == "browser"
 
     def _ordered_candidates(self) -> list[AccountSlot]:
         now = time.time()
@@ -387,7 +439,7 @@ class AccountPool:
             if not self.slots:
                 raise RuntimeError(
                     f"No configured Gemini Web accounts found in {self.accounts_path}. "
-                    "Add a full Cookie header (from DevTools Network tab) or cookie_json_file."
+                    "Run `grab_cookies.py --name web-account-1` to set up a browser profile."
                 )
 
             if account_name:
@@ -400,26 +452,27 @@ class AccountPool:
             errors: list[str] = []
             for slot in candidates:
                 try:
-                    client = await self._ensure_client(slot)
-                    resolved_model = _pick_model_name(client, model, slot.default_model)
-                    chat = client.start_chat(model=resolved_model) if resolved_model else client.start_chat()
+                    backend = await self._ensure_backend(slot)
+                    chat = await backend.new_chat(model or slot.default_model)
                     sid = f"neon-{uuid.uuid4().hex[:10]}"
                     session = NeonSession(
                         session_id=sid,
                         account_name=slot.name,
                         workspace_dir=str(Path(workspace_dir).resolve()),
-                        model=resolved_model or "default",
+                        model=chat.model,
                         chat=chat,
+                        transport=backend.transport,
                     )
                     self.sessions[sid] = session
                     self.save_session(sid)
                     return session
                 except Exception as exc:
-                    slot.initialized = False
-                    slot.client = None
+                    cat, cd, reset = _classify_error(exc)
+                    if reset:
+                        await self._reset_backend(slot)
                     slot.error_count += 1
-                    slot.last_error = str(exc)
-                    slot.cooldown_until = time.time() + 180
+                    slot.last_error = f"{cat}: {exc}"
+                    slot.cooldown_until = time.time() + cd
                     errors.append(f"{slot.name}: {exc}")
 
             raise RuntimeError("All Gemini Web accounts failed to initialize: " + " | ".join(errors))
@@ -454,29 +507,17 @@ class AccountPool:
                     f"Persisted session {session_id!r} references unavailable or disabled account {account_name!r}."
                 )
 
-            client = await self._ensure_client(slot)
-            saved_model = rec.get("model")
-            resolved_model = _pick_model_name(client, saved_model, slot.default_model)
-            saved_metadata = rec.get("chat_metadata")
-
-            start_kwargs: dict[str, Any] = {}
-            if resolved_model:
-                start_kwargs["model"] = resolved_model
-            if saved_metadata is not None:
-                start_kwargs["metadata"] = saved_metadata
-
-            try:
-                chat = client.start_chat(**start_kwargs)
-            except TypeError:
-                start_kwargs.pop("metadata", None)
-                chat = client.start_chat(**start_kwargs)
+            backend = await self._ensure_backend(slot)
+            saved_model = str(rec.get("model") or slot.default_model)
+            chat = await backend.restore_chat(saved_model, rec)
 
             session = NeonSession(
                 session_id=session_id,
                 account_name=slot.name,
                 workspace_dir=str(rec.get("workspace_dir") or ""),
-                model=resolved_model or (str(saved_model) if saved_model else "default"),
+                model=chat.model,
                 chat=chat,
+                transport=backend.transport,
                 created_at=float(rec.get("created_at") or time.time()),
                 updated_at=float(rec.get("updated_at") or time.time()),
                 turns=int(rec.get("turns") or 0),
@@ -489,18 +530,48 @@ class AccountPool:
         session_id: str,
         prompt: str,
         *,
-        files: Any = None,
-        thinking_level: Any = None,
-        timeout: float = 180.0,
-    ) -> tuple[Any, NeonSession, bool]:
+        files: list[Path] | None = None,
+        thinking_level: str | None = None,
+        timeout: float = 300.0,
+    ) -> tuple[Reply, NeonSession, bool]:
         session = await self.get_or_restore_session(session_id)
         primary_slot = self._get_slot(session.account_name)
 
+        async def _attempt_primary(send_prompt: str) -> Reply:
+            try:
+                return await session.chat.send(
+                    send_prompt,
+                    files=files,
+                    thinking_level=thinking_level,
+                    timeout=timeout,
+                )
+            except TransientBackendError as exc:
+                if not exc.submitted:
+                    await asyncio.sleep(1.5)
+                    return await session.chat.send(
+                        send_prompt,
+                        files=files,
+                        thinking_level=thinking_level,
+                        timeout=timeout,
+                    )
+                raise
+
         try:
-            resp = await asyncio.wait_for(
-                session.chat.send_message(prompt, files=files, thinking_level=thinking_level),
-                timeout=timeout,
-            )
+            try:
+                resp = await _attempt_primary(prompt)
+            except ChatGoneError:
+                # Chat deleted or Apps Activity off: open fresh chat on SAME account with system note
+                if primary_slot is None:
+                    raise
+                async with self._lock:
+                    backend = await self._ensure_backend(primary_slot)
+                    session.chat = await backend.new_chat(session.model)
+                note_prompt = (
+                    f"[System note: Prior chat URL for session {session.session_id} was unavailable; "
+                    f"started a fresh chat on the same account.]\n\n{prompt}"
+                )
+                resp = await _attempt_primary(note_prompt)
+
             if primary_slot is not None:
                 primary_slot.success_count += 1
                 primary_slot.last_used_at = time.time()
@@ -508,16 +579,23 @@ class AccountPool:
             session.turns += 1
             self.save_session(session.session_id)
             return (resp, session, False)
+
         except Exception as primary_exc:
-            category, cooldown_sec, reset_client = _classify_error(primary_exc)
+            category, cooldown_sec, reset_backend = _classify_error(primary_exc)
             failed_account = session.account_name
             if primary_slot is not None:
                 primary_slot.error_count += 1
                 primary_slot.last_error = f"{category}: {primary_exc}"
                 primary_slot.cooldown_until = time.time() + cooldown_sec
-                if reset_client:
-                    primary_slot.initialized = False
-                    primary_slot.client = None
+                if reset_backend:
+                    await self._reset_backend(primary_slot)
+
+            # Never double-submit a prompt that was already submitted to the primary account
+            if isinstance(primary_exc, TransientBackendError) and primary_exc.submitted:
+                raise RuntimeError(
+                    f"Gemini Web turn on account {failed_account!r} failed after submit ({primary_exc}); "
+                    "not resubmitting to avoid duplicate prompts."
+                ) from primary_exc
 
             now = time.time()
             backups = [
@@ -534,12 +612,12 @@ class AccountPool:
             backup_slot = backups[0]
             try:
                 async with self._lock:
-                    client = await self._ensure_client(backup_slot)
-                    resolved_model = _pick_model_name(client, session.model, backup_slot.default_model)
-                    new_chat = client.start_chat(model=resolved_model) if resolved_model else client.start_chat()
+                    backend = await self._ensure_backend(backup_slot)
+                    new_chat = await backend.new_chat(session.model)
                     session.account_name = backup_slot.name
                     session.chat = new_chat
-                    session.model = resolved_model or "default"
+                    session.model = new_chat.model
+                    session.transport = backend.transport
 
                 retry_prompt = prompt
                 if session.turns > 0:
@@ -549,8 +627,10 @@ class AccountPool:
                         f"Continue seamlessly with the request below.]\n\n{prompt}"
                     )
 
-                resp = await asyncio.wait_for(
-                    session.chat.send_message(retry_prompt, files=files, thinking_level=thinking_level),
+                resp = await session.chat.send(
+                    retry_prompt,
+                    files=files,
+                    thinking_level=thinking_level,
                     timeout=timeout,
                 )
                 backup_slot.success_count += 1
@@ -565,8 +645,7 @@ class AccountPool:
                 backup_slot.last_error = f"{b_cat}: {backup_exc}"
                 backup_slot.cooldown_until = time.time() + b_cd
                 if b_reset:
-                    backup_slot.initialized = False
-                    backup_slot.client = None
+                    await self._reset_backend(backup_slot)
                 raise RuntimeError(
                     f"Gemini Web send failed on primary account {failed_account!r} ({category}: {primary_exc}) "
                     f"and failover account {backup_slot.name!r} ({b_cat}: {backup_exc})."
@@ -586,6 +665,20 @@ class AccountPool:
                 slot.last_error = reason
                 break
 
+    async def aclose(self) -> None:
+        backends = [s.backend for s in self.slots if s.backend is not None]
+        for s in self.slots:
+            s.backend = None
+            s.initialized = False
+        if backends:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(b.aclose() for b in backends), return_exceptions=True),
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
+
     def status_summary(self) -> dict[str, Any]:
         now = time.time()
         return {
@@ -594,6 +687,7 @@ class AccountPool:
             "accounts": [
                 {
                     "name": s.name,
+                    "transport": s.transport,
                     "authuser": s.authuser,
                     "default_model": s.default_model,
                     "enabled": s.enabled,
@@ -611,6 +705,7 @@ class AccountPool:
                 {
                     "session_id": sess.session_id,
                     "account": sess.account_name,
+                    "transport": sess.transport,
                     "model": sess.model,
                     "workspace_dir": sess.workspace_dir,
                     "turns": sess.turns,
@@ -621,9 +716,11 @@ class AccountPool:
                 {
                     "session_id": rec.get("session_id", sid),
                     "account": rec.get("account_name"),
+                    "transport": rec.get("transport", "browser"),
                     "model": rec.get("model"),
                     "workspace_dir": rec.get("workspace_dir"),
                     "turns": rec.get("turns", 0),
+                    "chat_url": rec.get("chat_url"),
                     "created_at": rec.get("created_at"),
                     "updated_at": rec.get("updated_at"),
                 }

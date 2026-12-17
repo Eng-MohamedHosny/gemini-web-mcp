@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-# Ensure Node BotGuard sidecar resolves node_modules/playwright-core regardless of caller cwd
+# Ensure Node BotGuard sidecar resolves node_modules/playwright-core if opt-in API transport is used
 _PROJECT_ROOT = Path(__file__).parent.resolve()
 _NODE_MODULES = str(_PROJECT_ROOT / "node_modules")
 os.environ["NODE_PATH"] = (
@@ -47,10 +47,21 @@ If you need to inspect more files, search the codebase, or view git history/diff
   "git_show": ["HEAD"]
 }
 ```
-Note: Large whole files (>12KB without a line range) are automatically uploaded to you as native file attachments with a compact symbol outline in chat so you see the full file without truncation.
+Note: Large whole files (>12KB without a line range) are uploaded natively as attachments on the browser transport (along with a symbol outline), or summarized as an outline on API transport. Request exact slices via `need_files: ["path.py:START-END"]` when you only need a section.
 The local bridge will gather those read-only resources from the user's workspace and reply immediately in this same session.
 Do NOT invent file contents or line numbers you haven't seen.
 Once you have enough context, respond WITHOUT any ```neon-request``` block and give a crisp, concrete, step-by-step plan (exact files, exact changes, edge cases, and verification commands) so Hydrogen can execute cleanly."""
+
+pool = AccountPool()
+
+
+@asynccontextmanager
+async def _lifespan(_server: Any):
+    try:
+        yield {}
+    finally:
+        await pool.aclose()
+
 
 mcp = MCPServer(
     name="gemini-web-planner",
@@ -59,18 +70,19 @@ mcp = MCPServer(
         "autonomous read-only workspace access, then execute the plan with your native tools, "
         "and use neon_followup to send diffs or errors back to the same Neon session."
     ),
+    lifespan=_lifespan,
 )
-
-pool = AccountPool()
 
 
 def _prepare_files_and_attachments(
     workspace_dir: str,
     files: list[str] | None,
     attach_files: list[str] | None,
+    *,
     max_files: int = 12,
+    auto_attach_large: bool = True,
 ) -> tuple[list[str], list[Path] | None]:
-    """Prepare prompt sections and native attachments, auto-attaching large whole files."""
+    """Prepare prompt sections and native attachments, optionally auto-attaching large whole files."""
     sections: list[str] = []
     attachments: list[Path] = []
     seen: set[Path] = set()
@@ -85,12 +97,20 @@ def _prepare_files_and_attachments(
         return True
 
     for rel in (attach_files or [])[:8]:
-        p = resolve_jailed_path(workspace_dir, rel)
+        try:
+            p = resolve_jailed_path(workspace_dir, rel)
+        except ValueError as e:
+            sections.append(f"=== attach {rel} ===\n[rejected: {e}]")
+            continue
         if p.is_file():
             _add(p)
 
     for fspec in (files or [])[:max_files]:
-        section, attach_path = prepare_workspace_file(workspace_dir, fspec)
+        section, attach_path = prepare_workspace_file(
+            workspace_dir,
+            fspec,
+            auto_attach_large=auto_attach_large,
+        )
         if attach_path is not None:
             if not _add(attach_path):
                 section = read_workspace_file(workspace_dir, fspec)
@@ -113,6 +133,7 @@ async def _run_explore_loop(
     attached_history: list[str] = []
     final_text = ""
     final_thoughts: str | None = None
+    last_meta: dict[str, Any] = {}
     failover_switched = False
 
     rounds = max(0, min(int(max_explore_rounds), 5))
@@ -130,7 +151,7 @@ async def _run_explore_loop(
             prompt,
             files=files_to_send,
             thinking_level=thinking_level,
-            timeout=180.0,
+            timeout=300.0,
         )
         if switched:
             failover_switched = True
@@ -138,23 +159,32 @@ async def _run_explore_loop(
         files_to_send = None
         final_text = getattr(resp, "text", "") or ""
         final_thoughts = getattr(resp, "thoughts", None)
+        last_meta = getattr(resp, "meta", {}) or {}
 
         req = parse_neon_resource_request(final_text)
         if not req or round_idx == rounds:
             break
 
         explore_log.append({"round": round_idx + 1, "requested": req})
-        prompt, round_attachments = fulfill_neon_request_with_attachments(session.workspace_dir, req)
+        auto_attach = pool.supports_native_uploads(session.session_id)
+        prompt, round_attachments = fulfill_neon_request_with_attachments(
+            session.workspace_dir,
+            req,
+            auto_attach_large=auto_attach,
+        )
         files_to_send = round_attachments or None
 
     return {
         "session_id": session.session_id,
         "account": session.account_name,
+        "transport": session.transport,
         "model": session.model,
         "turns": session.turns,
         "failover_switched": failover_switched,
         "attached_files": attached_history,
         "explore_rounds": explore_log,
+        "extraction": last_meta.get("extraction"),
+        "chat_url": last_meta.get("chat_url"),
         "thoughts_summary": (final_thoughts[:800] + "...") if final_thoughts and len(final_thoughts) > 800 else final_thoughts,
         "response": final_text,
     }
@@ -167,9 +197,9 @@ def neon_status() -> str:
 
 
 @mcp.tool()
-def neon_reload_accounts() -> str:
+async def neon_reload_accounts() -> str:
     """Reload accounts.json from disk without restarting the MCP server."""
-    count = pool.reload_accounts()
+    count = await pool.areload_accounts()
     return json.dumps({"reloaded_accounts": count, **pool.status_summary()}, indent=2)
 
 
@@ -194,7 +224,7 @@ async def neon_plan(
         files: Optional list of relative paths (supports 'path.py:10-120') to include upfront.
         include_tree: Include a compact directory tree of workspace_dir.
         include_git_status: Include git status summary.
-        model: Target Gemini Web model name/slug (e.g. 'gemini-4-neon', 'gemini-4-carbon', 'auto').
+        model: Target Gemini Web model name/slug (e.g. 'neon', 'hydrogen', 'auto').
         thinking_level: 'low', 'medium', or 'high' (default 'medium').
         max_explore_rounds: How many autonomous file/grep fetch rounds Neon may take (0-5).
         attach_files: Optional relative paths to images/PDFs/files to upload natively to Gemini Web.
@@ -211,8 +241,13 @@ async def neon_plan(
         sections.append(f"=== WORKSPACE TREE ===\n{build_tree(session.workspace_dir)}")
     if include_git_status:
         sections.append(get_git_context(session.workspace_dir, include_diff=False))
+    auto_attach = pool.supports_native_uploads(session.session_id)
     file_sections, attachments = _prepare_files_and_attachments(
-        session.workspace_dir, files, attach_files, max_files=12
+        session.workspace_dir,
+        files,
+        attach_files,
+        max_files=12,
+        auto_attach_large=auto_attach,
     )
     sections.extend(file_sections)
     result = await _run_explore_loop(
@@ -240,8 +275,13 @@ async def neon_followup(
     sections: list[str] = [message]
     if include_git_diff:
         sections.append(get_git_context(session.workspace_dir, include_diff=True))
+    auto_attach = pool.supports_native_uploads(session.session_id)
     file_sections, attachments = _prepare_files_and_attachments(
-        session.workspace_dir, files, attach_files, max_files=10
+        session.workspace_dir,
+        files,
+        attach_files,
+        max_files=10,
+        auto_attach_large=auto_attach,
     )
     sections.extend(file_sections)
     result = await _run_explore_loop(

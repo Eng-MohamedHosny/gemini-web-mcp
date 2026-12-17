@@ -33,7 +33,66 @@ IGNORED_DIRS = {
     ".idea",
     ".vs",
     "profiles",
+    "logs",
 }
+
+SECRET_DIR_NAMES = {
+    ".git",
+    "profiles",
+    "logs",
+}
+
+SECRET_FILE_PATTERNS = (
+    "accounts.json",
+    "accounts*.json",
+    "sessions.json",
+    "sessions*.json",
+    "cookies.json",
+    "cookies*.json",
+    "credentials*.json",
+    "*.cookie",
+    "*.cookies",
+    ".env",
+    ".env.*",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".git-credentials",
+    "*.pem",
+    "*.key",
+    "*.pfx",
+    "*.p12",
+    "*.tfstate",
+    "id_rsa",
+    "id_rsa.*",
+    "id_ed25519",
+    "id_ed25519.*",
+    "id_ecdsa",
+    "id_ecdsa.*",
+)
+
+_SAFE_ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template"}
+_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def is_secret_path(rel_posix: str) -> bool:
+    """Return True if any directory segment or filename matches sensitive/secret paths."""
+    parts = [p for p in rel_posix.replace("\\", "/").split("/") if p]
+    if not parts:
+        return False
+    # Deny sensitive folders (e.g. profiles/*, .git/*, logs/*) at any depth
+    for seg in parts[:-1]:
+        if seg.lower() in SECRET_DIR_NAMES:
+            return True
+    name = parts[-1].lower()
+    if name in SECRET_DIR_NAMES:
+        return True
+    if name in _SAFE_ENV_EXAMPLES:
+        return False
+    for pat in SECRET_FILE_PATTERNS:
+        if fnmatch.fnmatchcase(name, pat):
+            return True
+    return False
 
 BINARY_EXTENSIONS = {
     ".exe", ".dll", ".pdb", ".obj", ".o", ".a", ".lib", ".so", ".dylib",
@@ -53,9 +112,11 @@ def resolve_jailed_path(workspace_dir: str | Path, rel_path: str) -> Path:
         raise ValueError("Empty file path")
     candidate = (root / cleaned).resolve()
     try:
-        candidate.relative_to(root)
+        rel = candidate.relative_to(root)
     except ValueError as exc:
         raise ValueError(f"Path escapes workspace root: {rel_path}") from exc
+    if is_secret_path(rel.as_posix()):
+        raise ValueError(f"Access denied (sensitive file): {rel.as_posix()}")
     return candidate
 
 
@@ -88,6 +149,7 @@ def build_tree(
         filtered = [
             e for e in entries
             if not (e.is_dir() and e.name in IGNORED_DIRS)
+            and not (not e.is_dir() and is_secret_path(e.name))
         ]
         for idx, entry in enumerate(filtered):
             if count >= max_entries:
@@ -140,12 +202,15 @@ def prepare_workspace_file(
     *,
     inline_threshold: int = INLINE_FILE_THRESHOLD,
     max_inline_chars: int = 24000,
+    auto_attach_large: bool = False,
 ) -> tuple[str, Path | None]:
     """Return (prompt_section, attachment_path_or_None).
 
-    Small files and explicit line ranges are inlined with line numbers.
-    Whole text files larger than `inline_threshold` are returned as a native
-    attachment Path plus a clean summary + symbol outline for the chat body.
+    - Small files (<= inline_threshold) and explicit line ranges are inlined with exact line numbers.
+    - Large whole text files (> inline_threshold) send a clean compact Symbol Outline + head preview
+      so chat context stays clean and Neon can request exact line ranges (e.g. file.py:500-650)
+      without hitting Gemini Web's unstable processSession file-upload transport.
+    - Set auto_attach_large=True only if native upload is explicitly desired.
     """
     rel_path, start_line, end_line = parse_file_spec(file_spec)
     try:
@@ -158,7 +223,7 @@ def prepare_workspace_file(
 
     size_bytes = path.stat().st_size
     if path.suffix.lower() in BINARY_EXTENSIONS:
-        return (f"=== {rel_path} ===\n[attached binary file ({size_bytes} bytes)]", path)
+        return (f"=== {rel_path} ===\n[skipped binary file ({size_bytes} bytes); use attach_files if needed]", None)
 
     # Explicit line range -> always inline with exact line numbers
     if start_line is not None or end_line is not None:
@@ -172,12 +237,27 @@ def prepare_workspace_file(
     if len(raw) <= inline_threshold:
         return (read_workspace_file(workspace_dir, file_spec, max_chars=max_inline_chars), None)
 
-    total_lines = len(raw.splitlines())
-    outline = extract_symbol_outline(raw)
-    summary = f"=== {rel_path} (ATTACHED as native file: {total_lines} lines, {size_bytes} bytes — full content attached, not truncated) ==="
+    all_lines = raw.splitlines()
+    total_lines = len(all_lines)
+    outline = extract_symbol_outline(raw, max_symbols=80)
+
+    if auto_attach_large:
+        summary = f"=== {rel_path} (ATTACHED as native file: {total_lines} lines, {size_bytes} bytes) ==="
+        if outline:
+            summary += f"\nSymbol outline:\n{outline}"
+        return (summary, path)
+
+    preview_count = min(60, total_lines)
+    head_preview = "\n".join(f"{i}: {all_lines[i - 1]}" for i in range(1, preview_count + 1))
+    parts = [
+        f"=== {rel_path} (LARGE FILE OUTLINE: {total_lines} lines, {size_bytes} bytes) ===",
+        "To keep chat context clean, only the symbol outline and head preview are shown. "
+        f"Request exact slices via `need_files: [\"{rel_path}:START-END\"]` or search with `grep`.",
+    ]
     if outline:
-        summary += f"\nSymbol outline:\n{outline}"
-    return (summary, path)
+        parts.append(f"Symbol outline:\n{outline}")
+    parts.append(f"Head preview (lines 1-{preview_count}):\n{head_preview}")
+    return ("\n\n".join(parts), None)
 
 
 def parse_file_spec(spec: str) -> tuple[str, int | None, int | None]:
@@ -250,7 +330,15 @@ def grep_workspace(
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
         for fname in sorted(filenames):
+            if is_secret_path(fname):
+                continue
             fpath = Path(dirpath) / fname
+            try:
+                rel_path = fpath.resolve().relative_to(root)
+            except (OSError, ValueError):
+                continue
+            if is_secret_path(rel_path.as_posix()):
+                continue
             if fpath.suffix.lower() in BINARY_EXTENSIONS:
                 continue
             try:
@@ -319,6 +407,8 @@ def glob_workspace(
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
         for fname in sorted(filenames):
+            if is_secret_path(fname):
+                continue
             fpath = Path(dirpath) / fname
             try:
                 fpath.resolve().relative_to(root)
@@ -350,9 +440,11 @@ def get_git_log(
         proc = subprocess.run(
             ["git", "log", "--oneline", "-n", str(bounded)],
             cwd=str(root),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=8,
+            creationflags=_SUBPROCESS_FLAGS,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return f"[git log error: {exc}]"
@@ -382,11 +474,13 @@ def get_git_show(
 
     try:
         proc = subprocess.run(
-            ["git", "show", "--stat", "-p", cleaned, "--"],
+            ["git", "show", "--no-ext-diff", "--no-textconv", "--stat", "-p", cleaned, "--"],
             cwd=str(root),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=8,
+            creationflags=_SUBPROCESS_FLAGS,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return f"=== git show {cleaned} ===\n[git show error: {exc}]"
@@ -415,9 +509,11 @@ def get_git_context(
             proc = subprocess.run(
                 ["git", *args],
                 cwd=str(root),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=8,
+                creationflags=_SUBPROCESS_FLAGS,
             )
             if proc.returncode != 0:
                 return None
@@ -431,8 +527,8 @@ def get_git_context(
     parts.append(f"=== git status ===\n{status or '(clean)'}")
 
     if include_diff:
-        diff_stat = run_git(["diff", "--stat"])
-        diff_body = run_git(["diff"])
+        diff_stat = run_git(["diff", "--no-ext-diff", "--no-textconv", "--stat"])
+        diff_body = run_git(["diff", "--no-ext-diff", "--no-textconv"])
         if diff_stat:
             parts.append(f"=== git diff --stat ===\n{diff_stat}")
         if diff_body:
@@ -451,17 +547,52 @@ _NEON_REQ_BLOCK = re.compile(
 )
 
 
+_NEON_REQ_KEYS = {
+    "need_files",
+    "attach_files",
+    "grep",
+    "glob",
+    "git_diff",
+    "git_log",
+    "git_show",
+}
+
+
+def _extract_fallback_request_json(text: str) -> dict[str, Any] | None:
+    """Scan from the end for the last top-level JSON object with known request keys."""
+    decoder = json.JSONDecoder()
+    idx = len(text)
+    while idx > 0:
+        pos = text.rfind("{", 0, idx)
+        if pos == -1:
+            break
+        try:
+            obj, _ = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict) and (_NEON_REQ_KEYS & set(obj.keys())):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = pos
+    return None
+
+
 def parse_neon_resource_request(text: str) -> dict[str, Any] | None:
-    """Extract a ```neon-request { ... } ``` block if Neon asked for workspace resources."""
+    """Extract a ```neon-request { ... } ``` block (or fallback JSON) if Neon asked for workspace resources."""
     if not text:
         return None
-    m = _NEON_REQ_BLOCK.search(text)
-    if not m:
-        return None
-    try:
-        data = json.loads(m.group(1))
-    except json.JSONDecodeError:
-        return None
+    data: Any = None
+    matches = list(_NEON_REQ_BLOCK.finditer(text))
+    if matches:
+        for m in reversed(matches):
+            try:
+                cand = json.loads(m.group(1))
+                if isinstance(cand, dict):
+                    data = cand
+                    break
+            except json.JSONDecodeError:
+                continue
+    if data is None:
+        data = _extract_fallback_request_json(text)
     if not isinstance(data, dict):
         return None
 
@@ -514,8 +645,9 @@ def fulfill_neon_request_with_attachments(
     req: dict[str, Any],
     *,
     inline_threshold: int = INLINE_FILE_THRESHOLD,
+    auto_attach_large: bool = False,
 ) -> tuple[str, list[Path]]:
-    """Gather requested workspace resources, auto-attaching large files as native uploads."""
+    """Gather requested workspace resources, optionally auto-attaching large files as native uploads."""
     sections: list[str] = ["Here are the additional workspace resources you requested:"]
     attachments: list[Path] = []
     seen_attach: set[Path] = set()
@@ -531,7 +663,10 @@ def fulfill_neon_request_with_attachments(
 
     for fspec in req.get("need_files", []):
         section, attach_path = prepare_workspace_file(
-            workspace_dir, fspec, inline_threshold=inline_threshold
+            workspace_dir,
+            fspec,
+            inline_threshold=inline_threshold,
+            auto_attach_large=auto_attach_large,
         )
         if attach_path is not None:
             if not _add_attachment(attach_path):

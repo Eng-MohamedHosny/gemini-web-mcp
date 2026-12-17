@@ -6,6 +6,7 @@ cookies.json
 .env
 .env.*
 profiles/
+logs/
 
 # Virtual environments & dependencies
 .venv/

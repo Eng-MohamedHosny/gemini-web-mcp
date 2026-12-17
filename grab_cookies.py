@@ -11,6 +11,8 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright
 
+from profile_lock import ProfileLock
+
 ROOT = Path(__file__).parent
 ACCOUNTS_PATH = ROOT / "accounts.json"
 
@@ -18,6 +20,15 @@ ACCOUNTS_PATH = ROOT / "accounts.json"
 async def grab(account_name: str, model: str, timeout_sec: int = 240) -> int:
     profile_dir = ROOT / "profiles" / account_name
     profile_dir.mkdir(parents=True, exist_ok=True)
+    lock = ProfileLock(profile_dir)
+    lock.acquire()
+    try:
+        return await _grab_locked(account_name, model, profile_dir, timeout_sec)
+    finally:
+        lock.release()
+
+
+async def _grab_locked(account_name: str, model: str, profile_dir: Path, timeout_sec: int) -> int:
 
     async with async_playwright() as p:
         ctx = None
@@ -89,8 +100,11 @@ async def grab(account_name: str, model: str, timeout_sec: int = 240) -> int:
     accounts = [a for a in data.get("accounts", []) if a.get("name") != account_name]
     accounts.insert(0, {
         "name": account_name,
+        "transport": "browser",
         "authuser": authuser,
         "default_model": model,
+        "headless": "new",
+        "force_english_ui": True,
         "cookie_header": cookie_header,
         "cookie_json_file": None,
         "proxy": None,
@@ -104,7 +118,7 @@ async def grab(account_name: str, model: str, timeout_sec: int = 240) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Log in to Gemini Web and save full cookies to accounts.json")
     parser.add_argument("--name", default="web-account-1", help="Account slot name in accounts.json")
-    parser.add_argument("--model", default="gemini-4-neon", help="Default model for this account")
+    parser.add_argument("--model", default="neon", help="Default model for this account")
     args = parser.parse_args()
     return asyncio.run(grab(args.name, args.model))
 
