@@ -71,12 +71,16 @@ def test_parser_hardening() -> None:
 
 
 def test_large_file_prepare_modes() -> None:
-    # workspace_context.py is >12KB
-    sec_attach, path_attach = prepare_workspace_file(ROOT, "workspace_context.py", auto_attach_large=True)
+    # gemini_web/security/workspace_context.py is >12KB
+    sec_attach, path_attach = prepare_workspace_file(
+        ROOT, "gemini_web/security/workspace_context.py", auto_attach_large=True
+    )
     assert path_attach is not None and path_attach.name == "workspace_context.py"
     assert "ATTACHED as native file" in sec_attach
 
-    sec_outline, path_outline = prepare_workspace_file(ROOT, "workspace_context.py", auto_attach_large=False)
+    sec_outline, path_outline = prepare_workspace_file(
+        ROOT, "gemini_web/security/workspace_context.py", auto_attach_large=False
+    )
     assert path_outline is None
     assert "LARGE FILE OUTLINE" in sec_outline
 

@@ -1,6 +1,10 @@
 # Secrets, cookies, and browser profiles (NEVER commit)
 accounts.json
 sessions.json
+acp_sessions.json
+oauth_state*.json
+bridge.json
+passphrase
 cookies.json
 *.cookie*
 .env
@@ -18,6 +22,9 @@ __pycache__/
 *.py[cod]
 *.bak*
 *.tmp
+*.egg-info/
+build/
+dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
