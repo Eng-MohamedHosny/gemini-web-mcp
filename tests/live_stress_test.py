@@ -46,11 +46,11 @@ async def scenario_1_explore_and_native_upload(tmp_sessions: Path) -> str:
     try:
         task = (
             "Before answering, you MUST issue ONE ```neon-request``` block requesting: "
-            "glob `[\"*.py\"]`, `git_log: 3`, and `need_files: [\"workspace_context.py\"]` (whole file, no line range). "
-            "After receiving those resources (note workspace_context.py will be attached as a native file), "
+            "glob `[\"*.py\"]`, `git_log: 3`, and `need_files: [\"gemini_web/security/workspace_context.py\"]` (whole file, no line range). "
+            "After receiving those resources (note gemini_web/security/workspace_context.py will be attached as a native file), "
             "answer WITHOUT any neon-request block: "
-            "(1) quote the exact numeric value assigned to `INLINE_FILE_THRESHOLD` in workspace_context.py, "
-            "(2) name the last function defined at the bottom of workspace_context.py, "
+            "(1) quote the exact numeric value assigned to `INLINE_FILE_THRESHOLD` in gemini_web/security/workspace_context.py, "
+            "(2) name the last function defined at the bottom of gemini_web/security/workspace_context.py, "
             "(3) cite the oldest commit hash from git log, and "
             "(4) remember the project codename `FALCON-99` for our follow-up turn."
         )
@@ -75,8 +75,8 @@ async def scenario_1_explore_and_native_upload(tmp_sessions: Path) -> str:
 
         assert data.get("transport") == "browser", f"Expected browser transport, got {data.get('transport')}"
         assert data.get("explore_rounds"), "Expected at least 1 autonomous explore round!"
-        assert "workspace_context.py" in (data.get("attached_files") or []), (
-            f"Expected workspace_context.py to be uploaded natively! attached={data.get('attached_files')}"
+        assert "gemini_web/security/workspace_context.py" in (data.get("attached_files") or []), (
+            f"Expected gemini_web/security/workspace_context.py to be uploaded natively! attached={data.get('attached_files')}"
         )
         assert "12000" in resp_text, "Expected response to cite INLINE_FILE_THRESHOLD=12000 from uploaded workspace_context.py!"
         assert "fulfill_neon_request" in resp_text, "Expected response to cite fulfill_neon_request from uploaded workspace_context.py!"

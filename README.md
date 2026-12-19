@@ -1,169 +1,180 @@
 # gemini-web-mcp
 
-A local **Model Context Protocol (MCP)** server that bridges **Google Gemini Web (`Gemini 4 Neon`)** as an autonomous, read-only **Planner & Reviewer** with **Google Antigravity App / IDE / `agy` CLI / T3 Code** (running a fast executor like **Gemini 4 Hydrogen**).
+Unified cross-platform **ACP Coding Agent**, **Orchestrator**, **Remote MCP Bridge**, and **Local MCP Server** powered by **Google Gemini Web (`Gemini 4 Neon` & `Gemini 4 Hydrogen`)** over persistent Playwright Chrome sessions.
 
-> **Why this exists:** Many Google accounts have **Gemini 4 Neon** available on the Gemini Web app (`gemini.google.com`) even when Antigravity IDE/CLI quota is exhausted or restricted to Hydrogen/Flash. Meanwhile, upstream PyPI `gemini-webapi` (`2.1.1`) and reverse-engineered HTTP `processSession` clients regularly break with 400 errors, SSL/BotGuard stalls, and upload timeouts.
->
-> **`gemini-web-mcp`** drives a **warm, persistent Chrome browser session** via Playwright as its primary transport — zero reverse-engineered cookies/BotGuard breakage, full native multi-MB file uploads, real Gemini model + thinking-level picker (`Low` / `Medium` / `High`), clean Markdown extraction without touching your OS clipboard, and cross-process session restore via real `gemini.google.com/app/<id>` URLs. An opt-in `api` transport (`gemini-webapi` PR `#387`) is also kept available as a lazy fallback.
+> **Why this exists:** Many Google accounts have **Gemini 4 Neon** available on Gemini Web (`gemini.google.com`) even when IDE/CLI quotas are exhausted. `gemini-web-mcp` drives a warm, persistent Chrome profile (avoiding fragile reverse-engineered HTTP/BotGuard breakage) and exposes it natively to **T3 Code**, **Zed**, and **Google Antigravity** — complete with workspace-jailed editing, sandboxed shell commands, interactive approvals, and async T3 subagent orchestration.
 
 ---
 
-## Architecture (Hybrid Plan ↔ Execute)
+## Feature Highlights
+
+| Feature | What It Gives You |
+|---|---|
+| **Windows / Linux / macOS** | Native cross-platform support (no WSL required on Windows); platform-native config dirs & locking. |
+| **ACP Coding Agent & Orchestrator** | First-class ACP provider for **T3 Code** and **Zed** with model picker (`neon-high`, `neon-medium`, `neon-low`, `hydrogen`, `auto`), modes (`agent`, `orchestrator`, `readonly`), and approval policies (`ask-writes`, `ask-shell`, `auto`). |
+| **Native Custom Connector + Local Fallback** | Dual-engine design: Gemini Web calls live workspace tools over HTTPS (`@GeminiWeb` Custom Connector with EN/AR auto-approval), and automatically falls back to the local read-only `neon-request` engine if no connector/tunnel is active. |
+| **T3 Subagents Proxy** | Bridges `t3_orchestrator_capabilities`, `t3_delegate_task`, `t3_task_status`, and `t3_task_cancel` over the Control Bridge so Neon (Web) can delegate parallel `mode="async"` tasks to child agents with automatic wakeup review. |
+| **Multi-Account Failover (`AccountPool`)** | Round-robin multi-account pool with connector-ready prioritization, typed error cooldowns (quota `600s`, auth `1800s`, profile-lock `30s`), and seamless chat failover. |
+| **Receipt-Verified Multi-MB `ingest.py`** | Automatically chunks files above **320 KB** (under Gemini Web's ~393 KB limit) with `N|` line numbers, CSV header repetition, small-file bundling, 10-file/turn multi-stage uploads, adaptive half-split recovery, `2.5 MB` budget log compaction, `12,000`-char prompt offload, and SHA-256 session ledger deduplication. |
+| **Security Jail, Sandbox & Approvals** | OAuth 2.1 + PKCE + SHA-256 hashed tokens, loopback-only Control Bridge IPC, path jail with symlink/Windows Junction checks, secret denylist, env scrubbing, Win32 Job Objects / Linux `bubblewrap` / optional Docker sandbox, and fail-closed per-call approvals. |
+| **Arabic & Non-English UI Ready** | Forces English UI via `?hl=en` while also normalizing and detecting both English (`Allow once`) and Arabic (`السماح مرة واحدة` / `السماح`) connector prompts. |
+
+---
+
+## Architecture Snapshot
 
 ```mermaid
 flowchart LR
-    U[User in Antigravity App / IDE / T3 Code] --> H[Hydrogen Executor\nNative file edits, terminal, tests]
-    H -->|1. neon_plan| MCP[gemini-web-mcp\nLocal MCP Server]
-    MCP -->|2. Tree + git status + starter files| N[Gemini Web via Persistent Chrome\nGemini 4 Neon]
-    N -.->|3. Autonomous neon-request\nneed_files / glob / grep / git_log / git_show / attach_files| MCP
-    MCP -.->|4. Folder-jailed reads +\nNative Chrome file uploads (>12KB) + Symbol Outline| N
-    N -->|5. Concrete Step-by-Step Plan| H
-    H -->|6. Execute & test natively| WS[(Local Workspace)]
-    H -->|7. neon_followup + git diff| MCP --> N
+    U[T3 Code / Zed ACP\nor Antigravity Local MCP] <--> CORE[gemini-web Core\nACPRunner · ControlBridge\nT3Proxy · AccountPool · ingest.py]
+    CORE <--> PW[Persistent Chrome\nPlaywright + ?hl=en]
+    CORE <--> RMCP[RemoteMCPServer\nOAuth 2.1 · Path Jail · Sandbox]
+    RMCP <--> TUN[Tailscale Funnel\nor Cloudflared]
+    TUN <--> GW[Gemini Web\nCustom Connector]
+    PW <--> GW
 ```
 
-- **Zero loss of native tool calling:** Hydrogen performs all file edits, terminal commands, and tests using Antigravity's native tools.
-- **Autonomous read-only codebase exploration:** Neon isn't blind — if it needs more context before planning, it emits a `neon-request` block (`need_files`, `attach_files`, `glob`, `grep`, `git_diff`, `git_log`, `git_show`), and `gemini-web-mcp` fulfills it automatically inside a strict **folder jail** in the same Gemini Web session.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architecture diagram, dual-engine design, Control Bridge IPC protocol, async T3 wakeup flow, and security model.
 
 ---
 
-## Key Features & Capabilities
+## Quick Start
 
-- **Rock-Solid Persistent Browser Transport (`browser_backend.py` + `gemini_dom.py`):**
-  - One warm Chrome instance per account (`--headless=new` with automatic offscreen fallback, anti-occlusion flags, and forced English UI via `?hl=en`).
-  - Native **Model & Thinking-Level Picker** (`Neon` / `Hydrogen` / `Auto` × `Low` / `Medium` / `High`).
-  - **Zero OS Clipboard Interference:** Enters prompts via synthetic `ClipboardEvent('paste')` and captures clean Markdown (preserving fenced ```` ```neon-request ```` blocks and excluding thinking panels) by intercepting Gemini's Copy button inside page JS.
-  - **Idempotent Post-Submit Recovery:** Never double-submits a prompt; if a turn interrupts after submit, it reloads the chat URL once and harvests the finished answer.
-  - **Cross-Process Profile Lock (`profile_lock.py`):** Uses non-blocking OS locks (`profiles/<name>.mcp.lock`) so multiple MCP hosts fail fast (<100ms) instead of hanging on a busy Chrome profile, plus clean `MCPServer` lifespan shutdown with zero leaked `chrome.exe` processes.
-- **Receipt-Verified Multi-MB Ingestion (`ingest.py` + `account_pool.py`):**
-  - Small files and explicit line ranges (`path/to/file.py:100-220`) are inlined with exact line numbers.
-  - Whole files larger than **12 KB** are uploaded natively via Chrome's file chooser. Files above **320 KB** (under Gemini Web's observed ~393 KB per-file truncation limit) are **automatically chunked on clean line boundaries** with `N|` absolute line numbers, CSV header repetition, UTF-8 byte-safe mega-line splitting, and per-part **receipt verification** (with automatic adaptive half-split recovery if a receipt is missed).
-  - Multiple small text attachments are **auto-bundled** into a single structured `.txt` attachment to stay under Gemini Web's 10-file/turn cap; larger multi-file workloads stage across turns (using Hydrogen for fast ACK batches and Neon for the final task) with all-or-nothing failover.
-  - **1M-Token Context Protection & Session Ledger:** Safe raw budget (`2.5 MB` default, configurable via `max_ingest_mb` / `ingest_mode`) applies needle-preserving **log compaction** to massive logs above budget (never touching tabular CSV/TSV), while a per-session SHA-256 **ingest ledger** skips re-uploading unchanged files on `neon_followup`.
-  - Prompts exceeding **12,000 characters** are automatically offloaded (and chunked if needed) via the same ingest pipeline.
-- **Autonomous Workspace Exploration (`neon-request` protocol):**
-  - `need_files`, `attach_files`, `glob`, `grep` (streaming up to **20 MB** per file), `git_diff`, `git_log`, `git_show`.
-- **Multi-Account Pool & Automatic Failover (`account_pool.py`):**
-  - Configure multiple Google accounts in `accounts.json`.
-  - Typed error classification (`QuotaBackendError` → 600s cooldown, `AuthBackendError` → 1800s cooldown + clean backend reset, `ProfileLockedError` → fast 30s failover, `ChatGoneError` → fresh chat on same account).
-- **Cross-Process Session Persistence (`sessions.json`):**
-  - Stores non-secret session state (`session_id`, `account_name`, `workspace_dir`, `model`, `turns`, validated `chat_url`) atomically — cookies are **never** written to `sessions.json`.
-  - `neon_followup` restores the exact `gemini.google.com/app/<id>` conversation even across MCP server restarts.
-- **Strict Read-Only Security & Secret Denylist (`workspace_context.py`):**
-  - Every file read, glob, grep, and attachment is jailed inside `workspace_dir` (rejects `..`, absolute paths, and symlink escapes).
-  - Built-in **secret denylist** blocks sensitive directories (`.git/`, `profiles/`, `logs/`) and files (`accounts*.json`, `sessions*.json`, `cookies*.json`, `credentials*.json`, `.env`, `.env.*`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.tfstate`, and SSH private keys) from `need_files`, `attach_files`, `build_tree`, `glob`, and `grep`.
-  - `git show` refs are strictly validated (`^[A-Za-z0-9._/~^@+-]+$` and cannot start with `-`).
+### 1. Install
 
----
+Requires **Python 3.11+** and **Google Chrome** (or Microsoft Edge).
 
-## Exposed MCP Tools
-
-| Tool | Purpose |
-|---|---|
-| `neon_plan` | Start a Gemini Web (`neon`) planning session with workspace tree, git status, initial files, and autonomous explore rounds. |
-| `neon_followup` | Continue an active or persisted session (send errors, test output, or `include_git_diff=True` for code review). |
-| `neon_status` | Show configured accounts (no secrets), transport mode, discovered models, health metrics, active sessions, and persisted sessions. |
-| `neon_reload_accounts` | Hot-reload `accounts.json` without restarting the MCP server (safely preserving active Chrome runtimes). |
-| `neon_close_session` | Close and remove a session from memory and `sessions.json`. |
-
----
-
-## Quickstart Installation
-
-### Prerequisites
-- **Python 3.11+** (recommended with [`uv`](https://docs.astral.sh/uv/))
-- **Google Chrome** or **Microsoft Edge** installed locally
-
-### 1. Clone & Install Dependencies
-
-```powershell
+```bash
 git clone https://github.com/Eng-MohamedHosny/gemini-web-mcp.git
 cd gemini-web-mcp
 
-# Create Python virtual environment and install dependencies
+# Using uv (recommended)
 uv venv --python 3.11 .venv
-uv pip install --python .venv\Scripts\python.exe mcp==2.3.0 playwright pydantic
+uv pip install --python .venv/bin/python -e .
+
+# Or using pip (on Windows use .venv\Scripts\python.exe)
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
 ```
 
-*(On macOS / Linux, replace `.venv\Scripts\python.exe` with `.venv/bin/python`.)*
+### 2. Setup, Diagnostics & T3 Code Registration
 
-### 2. Sign In & Create Your Persistent Browser Profile (1-Step)
-
-```powershell
-.\.venv\Scripts\python.exe grab_cookies.py --name web-account-1
+```bash
+gemini-web setup
+gemini-web doctor
+gemini-web config t3
 ```
 
-A Chrome/Edge window will open at `https://gemini.google.com/app`. Sign in normally — as soon as Gemini loads, the script saves your persistent profile in `profiles/web-account-1/`, writes `accounts.json` (`"transport": "browser"`), and closes the window.
-
-To add a second Google account for automatic failover:
-
-```powershell
-.\.venv\Scripts\python.exe grab_cookies.py --name web-account-2
-```
-
-### 3. Verify Your Setup
-
-```powershell
-# Offline check (list configured accounts without launching Chrome)
-.\.venv\Scripts\python.exe verify_cookies.py --list
-
-# Live verification against Gemini Web (tests Browser Transport + Gemini 4 Neon)
-.\.venv\Scripts\python.exe verify_cookies.py --transport browser
-```
-
-Expected output:
-```text
-[INIT OK] web-account-1 (transport=browser, authuser=0) | model=neon (8.1s)
-[CHAT OK] web-account-1 (15.3s, extraction=copy) -> 'NEON_WEB_OK'
-  chat_url=https://gemini.google.com/app/...
-```
+For full step-by-step tunnel & Custom Connector instructions, see:
+- **[Windows 10/11 Native Setup (no WSL)](docs/SETUP_WINDOWS.md)**
+- **[Linux & macOS Setup (bwrap, Docker, systemd)](docs/SETUP_LINUX.md)**
+- **[T3 Code & Zed Usage Guide](docs/T3_CODE_GUIDE.md)**
 
 ---
 
-## Connecting to Google Antigravity App, IDE, CLI & T3 Code
+## CLI Command Reference
 
-Add `gemini-web-planner` to your Antigravity MCP config file:
+| Command | Description |
+|---|---|
+| `gemini-web --version` | Print installed package version (`1.0.0a1`). |
+| `gemini-web setup` | Interactive setup wizard (supports `--non-interactive`, `--public-url`, `--tunnel`, `--connector-name`, `--model`, `--mode`, `--approval`, `--port`). |
+| `gemini-web doctor` | Verify Python environment, accounts, browser profiles, tunnel health, OAuth, and sandbox (`--json`, `--live`). |
+| `gemini-web acp` | Start the stdio ACP agent server for T3 Code / Zed (`--approval`, `--mode`, `--local-only`). |
+| `gemini-web server` | Run the loopback Remote MCP server (`--port`, `--public-url`, `--no-tunnel`, `--host`, `--show-passphrase`). Set Docker sandboxing via `gemini-web config set sandbox_mode docker`. |
+| `gemini-web mcp` | Start the backward-compatible Local MCP stdio server (`neon_plan`, `neon_followup`, etc.). |
+| `gemini-web ask` | Run a one-shot prompt via the ACP runner (`-c/--continue`, `-m/--model`, `--mode`, `--approval`, `--cwd`, `--local-only`). |
+| `gemini-web config show` / `set <key> <val>` | Print effective configuration (no secrets) or validate and save an `AppConfig` key. |
+| `gemini-web config t3` / `zed` | Print ready-to-paste JSON snippets for T3 Code ACP providers or Zed `agent_servers`. |
+| `gemini-web accounts list` | List configured accounts without exposing secrets (`--json`). |
+| `gemini-web accounts mark-connector <name>` | Toggle `connector_ready` for an account in `accounts.json` (`--connector-name`, `--disable`). |
 
-- **Antigravity App:** `~/.gemini/antigravity/mcp_config.json`
-- **Antigravity IDE:** `~/.gemini/antigravity-ide/mcp_config.json`
-- **Antigravity CLI (`agy`):** `~/.gemini/config/mcp_config.json`
+---
+
+## Accounts & Browser Login (`grab_cookies.py` / `accounts.json`)
+
+You can sign in and manage persistent browser profiles directly using the included helper scripts:
+
+```bash
+# Windows: .\.venv\Scripts\python.exe grab_cookies.py --name web-account-1
+python grab_cookies.py --name web-account-1
+
+# Add a second Google account for automatic failover
+python grab_cookies.py --name web-account-2
+
+# List configured accounts offline (no browser launched)
+python verify_cookies.py --list
+
+# Live verification against Gemini Web (persistent Chrome + Gemini 4 Neon)
+python verify_cookies.py --transport browser
+```
+
+`grab_cookies.py` opens Chrome/Edge at `https://gemini.google.com/app`, saves the persistent profile under `profiles/<name>/`, and writes `accounts.json` (`"transport": "browser"`, `"headless": "new"`, `"force_english_ui": true`). Add `"connector_ready": true` (via `gemini-web accounts mark-connector <name>`) and optional `"connector_name": "GeminiWeb"` for accounts linked to your Remote MCP Custom Connector.
+
+Cross-process profile locking (`<profile>.mcp.lock` via `msvcrt.locking` on Windows / `fcntl.flock` on POSIX) prevents profile corruption if two processes touch the same account simultaneously.
+
+---
+
+## Backward-Compatible Local MCP (`server.py` / `gemini-web mcp`)
+
+The original Local MCP stdio server remains fully supported (root `server.py` is a compatibility shim for `gemini_web.local_mcp.server`):
+
+| Tool | Purpose |
+|---|---|
+| `neon_plan` | Start a Gemini Web (`neon`) planning session with workspace tree, git status, starter files, and autonomous `neon-request` explore rounds (`need_files`, `attach_files`, `glob`, `grep`, `git_diff`, `git_log`, `git_show`). |
+| `neon_followup` | Continue an active or persisted session (`sessions.json` with validated `gemini.google.com/app/<id>` URLs and zero cookies) to review errors, test logs, or `include_git_diff=True`. |
+| `neon_status` | Show configured accounts (no secrets), transport mode, discovered models, cooldowns, health stats, and active/persisted sessions. |
+| `neon_reload_accounts` | Hot-reload `accounts.json` without restarting the MCP server. |
+| `neon_close_session` | Close and remove a session from memory and `sessions.json`. |
+
+### Multi-MB Ingestion (`ingest.py`)
+- Files `<= 12 KB` and explicit line ranges (`path.py:100-220`) are inlined with exact line numbers.
+- Whole files `> 12 KB` upload natively on the browser transport; files `> 320 KB` are automatically chunked on clean line boundaries with `N|` absolute line numbers, CSV header repetition, UTF-8 byte-safe mega-line splitting, and per-part **receipt verification** (with adaptive half-split recovery if a receipt is missed).
+- Small text files are auto-bundled to stay under Gemini Web's 10-file/turn cap; larger workloads stage across turns (using Hydrogen for fast ACK batches and Neon for the final task) with all-or-nothing failover.
+- A `2.5 MB` default raw budget (`max_ingest_mb` / `ingest_mode`) applies needle-preserving log compaction to huge logs (never touching CSV/TSV), while a per-session SHA-256 **ingest ledger** avoids re-uploading unchanged files on follow-ups.
+
+### Antigravity MCP Config & Skill
+
+Add to your Antigravity MCP config (`~/.gemini/antigravity/mcp_config.json`, `~/.gemini/antigravity-ide/mcp_config.json`, or `~/.gemini/config/mcp_config.json`):
 
 ```json
 {
   "mcpServers": {
     "gemini-web-planner": {
-      "command": "H:\\Side Projects\\Tools\\gemini-web-mcp\\.venv\\Scripts\\python.exe",
-      "args": [
-        "H:\\Side Projects\\Tools\\gemini-web-mcp\\server.py"
-      ],
+      "command": "/path/to/gemini-web-mcp/.venv/bin/python",
+      "args": ["/path/to/gemini-web-mcp/server.py"],
       "disabled": false
     }
   }
 }
 ```
 
-*(Replace `H:\\Side Projects\\Tools\\gemini-web-mcp` with your actual clone path.)*
-
-### Optional: Install the Antigravity Skill
-
-Copy [`skills/neon-web-planner/SKILL.md`](skills/neon-web-planner/SKILL.md) into:
-- `~/.gemini/antigravity/skills/neon-web-planner/SKILL.md`
-- `~/.gemini/config/skills/neon-web-planner/SKILL.md`
-
-This teaches **Hydrogen** the full `neon_plan` → execute → `neon_followup(include_git_diff=True)` → `neon_close_session` loop automatically.
+Optionally copy [`skills/neon-web-planner/SKILL.md`](skills/neon-web-planner/SKILL.md) into `~/.gemini/antigravity/skills/neon-web-planner/SKILL.md` and `~/.gemini/config/skills/neon-web-planner/SKILL.md` to teach Hydrogen the full `neon_plan` → execute → `neon_followup(include_git_diff=True)` → `neon_close_session` workflow.
 
 ---
 
-## Example Usage in Antigravity
+## Documentation
 
-Switch your Antigravity chat model to **Gemini 4 Hydrogen**, then prompt:
-
-> *"Use `neon_plan` from `gemini-web-planner` to design the refactor for our authentication middleware. Let Neon inspect any files it needs, then implement the plan using your native tools, run the test suite, and send the final diff to `neon_followup` with `include_git_diff=True` for Neon's review."*
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System diagram, dual-engine design, Control Bridge IPC, T3 async wakeup, and security model
+- [docs/SETUP_WINDOWS.md](docs/SETUP_WINDOWS.md) — Native Windows 10/11 setup guide (no WSL required)
+- [docs/SETUP_LINUX.md](docs/SETUP_LINUX.md) — Linux & macOS setup guide (`bubblewrap`, Docker, `systemd` user service)
+- [docs/T3_CODE_GUIDE.md](docs/T3_CODE_GUIDE.md) — T3 Code & Zed ACP provider, models, modes, approvals, and subagent orchestration
 
 ---
 
-## License
+## Development & Tests
 
+```bash
+pip install -e ".[dev]"
+pytest -v --ignore=tests/live_stress_test.py
+```
+
+CI runs automatically on Ubuntu, Windows, and macOS (Python 3.11 & 3.12) via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+---
+
+## Notice & License
+
+- **Terms of Service Notice:** `gemini-web-mcp` automates your own authenticated browser session on `gemini.google.com`. Use a secondary Google account and keep approvals and sandboxing enabled.
 - Built on the official [Model Context Protocol Python SDK (`mcp`)](https://github.com/modelcontextprotocol/python-sdk) and [Playwright](https://playwright.dev/python/).
-- Optional legacy `api` transport fallback wraps [`luuquangvu/Gemini-API`](https://github.com/luuquangvu/Gemini-API) (PR `#387` fork of `HanaokaYuzu/Gemini-API`).
+- Optional legacy `api` extra (`pip install -e ".[api]"`) wraps [`luuquangvu/Gemini-API`](https://github.com/luuquangvu/Gemini-API).
 - Released under the [MIT License](LICENSE).
