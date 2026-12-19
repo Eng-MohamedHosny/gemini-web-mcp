@@ -9,8 +9,11 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal
+
+ProgressCallback = Callable[[str], Awaitable[None]]
 
 from gemini_web.browser.backend_base import (
     AuthBackendError,
@@ -97,6 +100,29 @@ async def _resolve_locator(root: Any, key: str, selector_hits: dict[str, int]) -
         except Exception:
             continue
     return root.locator(cands[0]).first
+
+
+async def _sleep_or_cancel(delay: float, cancel_event: asyncio.Event | None) -> bool:
+    """Sleep up to delay seconds; return True immediately if cancel_event is set."""
+    if cancel_event is None:
+        await asyncio.sleep(delay)
+        return False
+    if cancel_event.is_set():
+        return True
+    try:
+        await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+async def _emit_progress(progress_cb: ProgressCallback | None, message: str) -> None:
+    if progress_cb is None:
+        return
+    try:
+        await progress_cb(message)
+    except Exception:
+        pass
 
 
 class BrowserRuntime:
@@ -328,6 +354,192 @@ class BrowserRuntime:
             except Exception:
                 pass
 
+    async def _try_click_stop(self, page: Any, selector_hits: dict[str, int] | None = None) -> bool:
+        """Best-effort click on Gemini's Stop button to halt in-flight generation."""
+        hits = selector_hits if selector_hits is not None else {}
+        for idx, css in enumerate(SELECTORS["stop_btn"]):
+            loc = page.locator(css).first
+            try:
+                if await loc.count() == 0:
+                    continue
+                if hasattr(loc, "is_visible") and not await loc.is_visible():
+                    continue
+                hits["stop_btn"] = idx
+                await loc.click(timeout=3_000)
+                return True
+            except Exception:
+                continue
+        return False
+
+    async def _insert_connector_mention(
+        self,
+        page: Any,
+        connector_name: str,
+        selector_hits: dict[str, int] | None = None,
+    ) -> bool:
+        """Type @<connector_name> via real keystrokes and select matching autocomplete option if shown."""
+        clean_name = (connector_name or "").lstrip("@").strip()
+        if not clean_name:
+            return False
+
+        hits = selector_hits if selector_hits is not None else {}
+        editor = await _resolve_locator(page, "editor", hits)
+        await editor.click(timeout=8_000)
+        await editor.evaluate(
+            """(el) => {
+                el.focus();
+                if ((el.innerText || '').trim().length > 0) {
+                    document.execCommand('selectAll', false, null);
+                    document.execCommand('delete', false, null);
+                }
+            }"""
+        )
+
+        # Real keystrokes so Gemini Web's @ mention autocomplete triggers
+        await page.keyboard.type(f"@{clean_name}", delay=25)
+
+        target_low = clean_name.lower()
+        selected = False
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            for idx, css in enumerate(SELECTORS["connector_menu_items"]):
+                items = page.locator(css)
+                try:
+                    count = await items.count()
+                except Exception:
+                    continue
+                for i in range(count):
+                    el = items.nth(i)
+                    try:
+                        if not await el.is_visible():
+                            continue
+                        text = (await el.inner_text() or "").strip()
+                    except Exception:
+                        continue
+                    if target_low in text.lower():
+                        hits["connector_menu_items"] = idx
+                        try:
+                            await el.click(timeout=3_000)
+                            selected = True
+                        except Exception:
+                            try:
+                                await page.keyboard.press("Enter")
+                                selected = True
+                            except Exception:
+                                pass
+                        break
+                if selected:
+                    break
+            if selected:
+                break
+            await asyncio.sleep(0.15)
+
+        if not selected:
+            await page.keyboard.type(" ", delay=10)
+        else:
+            await asyncio.sleep(0.15)
+        return selected
+
+    async def _wait_for_response(
+        self,
+        page: Any,
+        *,
+        before: dict[str, Any],
+        net_error: list[tuple[int, str]],
+        timeout: float,
+        thinking_level: str | None = None,
+        connector_name: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+        progress_cb: ProgressCallback | None = None,
+        selector_hits: dict[str, int] | None = None,
+    ) -> int:
+        """Poll Gemini Web until response finishes, auto-approving connector prompts and honoring cancel_event."""
+        hits = selector_hits if selector_hits is not None else {}
+        effective_timeout = max(timeout, 600.0) if (thinking_level == "high") else timeout
+        deadline = time.monotonic() + effective_timeout
+        prev_len = -1
+        stable_polls = 0
+        connector_allows_clicked = 0
+        last_allow_probe = time.monotonic()
+        emitted_thinking = False
+
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                await self._try_click_stop(page, hits)
+                raise asyncio.CancelledError("Cancelled by caller")
+
+            # Check network errors first
+            for status, url in net_error:
+                if status == 429:
+                    raise QuotaBackendError(f"Gemini Web returned HTTP 429 on {url}")
+                if status in (401, 403):
+                    raise AuthBackendError(f"Gemini Web returned HTTP {status} on {url}")
+
+            st = await page.evaluate("() => window.__gwm.state()")
+
+            if connector_name:
+                now = time.monotonic()
+                allow_visible = bool(st.get("allowPromptVisible"))
+                if allow_visible or (now - last_allow_probe >= 1.2):
+                    last_allow_probe = now
+                    try:
+                        click_res = await page.evaluate("() => window.__gwm.clickAllowPrompt()")
+                    except Exception:
+                        click_res = None
+                    if isinstance(click_res, dict) and click_res.get("clicked"):
+                        connector_allows_clicked += 1
+                        deadline = time.monotonic() + effective_timeout
+                        stable_polls = 0
+                        prev_len = -1
+                        lbl = click_res.get("label") or "Allow"
+                        await _emit_progress(progress_cb, f"Approved connector tool call ({lbl})...")
+                        if await _sleep_or_cancel(0.4, cancel_event):
+                            await self._try_click_stop(page, hits)
+                            raise asyncio.CancelledError("Cancelled by caller")
+                        continue
+
+            if st.get("generating") and not emitted_thinking:
+                emitted_thinking = True
+                await _emit_progress(progress_cb, "Thinking...")
+
+            if (
+                st.get("error")
+                and not st.get("generating")
+                and not (connector_name and st.get("allowPromptVisible"))
+                and st["responses"] <= before["responses"]
+            ):
+                err_txt = str(st["error"])
+                err_low = err_txt.lower()
+                if any(k in err_low for k in ("limit", "quota", "too many", "429")):
+                    raise QuotaBackendError(f"Gemini Web UI error: {err_txt}")
+                if any(k in err_low for k in ("sign in", "log in", "session expired")):
+                    raise AuthBackendError(f"Gemini Web UI auth error: {err_txt}")
+                raise TransientBackendError(f"Gemini Web UI error: {err_txt}", submitted=True)
+
+            if (
+                st["responses"] > before["responses"]
+                and not st.get("generating")
+                and not (connector_name and st.get("allowPromptVisible"))
+                and st["hasActions"]
+                and st["lastLen"] > 0
+            ):
+                if st["lastLen"] == prev_len and st["quietMs"] >= 1200:
+                    stable_polls += 1
+                    if stable_polls >= 2:
+                        return connector_allows_clicked
+                else:
+                    stable_polls = 0
+                    prev_len = st["lastLen"]
+
+            if await _sleep_or_cancel(0.4, cancel_event):
+                await self._try_click_stop(page, hits)
+                raise asyncio.CancelledError("Cancelled by caller")
+
+        raise TransientBackendError(
+            f"Timed out after {effective_timeout:.0f}s waiting for Gemini Web response.",
+            submitted=True,
+        )
+
     async def aclose(self) -> None:
         await self._close_browser_only()
         self.lock.release()
@@ -557,19 +769,25 @@ class BrowserChat:
         page: Any,
         prompt: str,
         selector_hits: dict[str, int],
+        *,
+        clear_first: bool = True,
     ) -> None:
         editor = await _resolve_locator(page, "editor", selector_hits)
-        await editor.click(timeout=8_000)
-        # Clear any leftover draft safely
-        await editor.evaluate(
-            """(el) => {
-                el.focus();
-                if ((el.innerText || '').trim().length > 0) {
-                    document.execCommand('selectAll', false, null);
-                    document.execCommand('delete', false, null);
-                }
-            }"""
-        )
+        before_len = 0
+        if clear_first:
+            await editor.click(timeout=8_000)
+            # Clear any leftover draft safely
+            await editor.evaluate(
+                """(el) => {
+                    el.focus();
+                    if ((el.innerText || '').trim().length > 0) {
+                        document.execCommand('selectAll', false, null);
+                        document.execCommand('delete', false, null);
+                    }
+                }"""
+            )
+        else:
+            before_len = int(await editor.evaluate("el => (el.innerText || '').trim().length") or 0)
         # Synthetic paste event (never touches user's OS clipboard)
         await editor.evaluate(
             """(el, text) => {
@@ -585,9 +803,12 @@ class BrowserChat:
             prompt,
         )
         await asyncio.sleep(0.3)
-        ed_len = await editor.evaluate("el => (el.innerText || '').trim().length")
-        if ed_len == 0:
-            await editor.fill(prompt)
+        ed_len = int(await editor.evaluate("el => (el.innerText || '').trim().length") or 0)
+        if ed_len <= before_len:
+            if clear_first:
+                await editor.fill(prompt)
+            else:
+                await page.keyboard.insert_text(prompt)
             await asyncio.sleep(0.3)
 
     async def _extract_reply(
@@ -648,9 +869,19 @@ class BrowserChat:
         thinking_level: str | None = None,
         timeout: float = 300.0,
         model_override: str | None = None,
+        connector_name: str | None = None,
+        attach_connector: bool = False,
+        cancel_event: asyncio.Event | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> Reply:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Cancelled by caller")
+
         _check_fault_injection(self._runtime.account_name, "pre")
 
+        clean_connector = (connector_name or "").lstrip("@").strip() or None
+        connector_mention_selected: bool | None = None
+        connector_allows_clicked = 0
         temp_offload: Path | None = None
         send_files = list(files or [])
         send_prompt = prompt
@@ -678,6 +909,9 @@ class BrowserChat:
         selector_hits: dict[str, int] = {}
         try:
             async with self._runtime.send_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Cancelled by caller")
+
                 page = None
                 try:
                     page = await self._runtime.get_page()
@@ -695,7 +929,16 @@ class BrowserChat:
                     if send_files:
                         await self._upload_files(page, send_files, selector_hits)
 
-                    await self._fill_prompt(page, send_prompt, selector_hits)
+                    if attach_connector and clean_connector:
+                        await _emit_progress(progress_cb, f"Attaching @{clean_connector} connector...")
+                        connector_mention_selected = await self._runtime._insert_connector_mention(
+                            page, clean_connector, selector_hits
+                        )
+                        if connector_mention_selected:
+                            await page.keyboard.type(" ", delay=10)
+                        await self._fill_prompt(page, send_prompt, selector_hits, clear_first=False)
+                    else:
+                        await self._fill_prompt(page, send_prompt, selector_hits, clear_first=True)
 
                     before = await page.evaluate("() => window.__gwm.state()")
                 except BackendError as exc:
@@ -706,6 +949,9 @@ class BrowserChat:
                     if page is not None:
                         await self._runtime.save_forensics(page, "pre_submit", exc)
                     raise TransientBackendError(str(exc), submitted=False) from exc
+
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Cancelled by caller")
 
                 # Network watcher for language-agnostic 429 / 401 / 403 detection
                 net_error: list[tuple[int, str]] = []
@@ -731,11 +977,16 @@ class BrowserChat:
                     reg_deadline = time.monotonic() + 15.0
                     registered = False
                     while time.monotonic() < reg_deadline:
+                        if cancel_event is not None and cancel_event.is_set():
+                            await self._runtime._try_click_stop(page, selector_hits)
+                            raise asyncio.CancelledError("Cancelled by caller")
                         st = await page.evaluate("() => window.__gwm.state()")
                         if st["queries"] > before["queries"] or st["generating"] or st["responses"] > before["responses"]:
                             registered = True
                             break
-                        await asyncio.sleep(0.3)
+                        if await _sleep_or_cancel(0.3, cancel_event):
+                            await self._runtime._try_click_stop(page, selector_hits)
+                            raise asyncio.CancelledError("Cancelled by caller")
                     if not registered:
                         raise TransientBackendError(
                             "Prompt submission did not register in Gemini Web UI.",
@@ -746,52 +997,28 @@ class BrowserChat:
                     _check_fault_injection(self._runtime.account_name, "post")
 
                     # Poll until response finishes streaming & stabilizes
-                    effective_timeout = max(timeout, 600.0) if (thinking_level == "high") else timeout
-                    deadline = time.monotonic() + effective_timeout
-                    prev_len = -1
-                    stable_polls = 0
-
-                    while time.monotonic() < deadline:
-                        # Check network errors first
-                        for status, url in net_error:
-                            if status == 429:
-                                raise QuotaBackendError(f"Gemini Web returned HTTP 429 on {url}")
-                            if status in (401, 403):
-                                raise AuthBackendError(f"Gemini Web returned HTTP {status} on {url}")
-
-                        st = await page.evaluate("() => window.__gwm.state()")
-                        if st.get("error") and not st["generating"] and st["responses"] <= before["responses"]:
-                            err_txt = str(st["error"])
-                            err_low = err_txt.lower()
-                            if any(k in err_low for k in ("limit", "quota", "too many", "429")):
-                                raise QuotaBackendError(f"Gemini Web UI error: {err_txt}")
-                            if any(k in err_low for k in ("sign in", "log in", "session expired")):
-                                raise AuthBackendError(f"Gemini Web UI auth error: {err_txt}")
-                            raise TransientBackendError(f"Gemini Web UI error: {err_txt}", submitted=True)
-                        if (
-                            st["responses"] > before["responses"]
-                            and not st["generating"]
-                            and st["hasActions"]
-                            and st["lastLen"] > 0
-                        ):
-                            if st["lastLen"] == prev_len and st["quietMs"] >= 1200:
-                                stable_polls += 1
-                                if stable_polls >= 2:
-                                    break
-                            else:
-                                stable_polls = 0
-                                prev_len = st["lastLen"]
-                        await asyncio.sleep(0.4)
-                    else:
-                        raise TransientBackendError(
-                            f"Timed out after {effective_timeout:.0f}s waiting for Gemini Web response.",
-                            submitted=True,
-                        )
+                    connector_allows_clicked = await self._runtime._wait_for_response(
+                        page,
+                        before=before,
+                        net_error=net_error,
+                        timeout=timeout,
+                        thinking_level=thinking_level,
+                        connector_name=clean_connector,
+                        cancel_event=cancel_event,
+                        progress_cb=progress_cb,
+                        selector_hits=selector_hits,
+                    )
 
                 except TransientBackendError as exc:
                     if exc.submitted:
                         # Idempotent recovery: reload once and harvest if answer actually finished
-                        recovered = await self._try_recover_after_submit(page, before["queries"], selector_hits)
+                        recovered = await self._try_recover_after_submit(
+                            page,
+                            before["queries"],
+                            selector_hits,
+                            connector_name=clean_connector,
+                            connector_mention_selected=connector_mention_selected,
+                        )
                         if recovered is not None:
                             return recovered
                     await self._runtime.save_forensics(page, "send", exc)
@@ -831,6 +1058,9 @@ class BrowserChat:
                         "extraction": extraction,
                         "chat_url": self.chat_url,
                         "selector_hits": selector_hits,
+                        "connector_name": clean_connector,
+                        "connector_mention_selected": connector_mention_selected,
+                        "connector_allows_clicked": connector_allows_clicked,
                         **picker_meta,
                     },
                 )
@@ -846,6 +1076,9 @@ class BrowserChat:
         page: Any,
         before_queries: int,
         selector_hits: dict[str, int],
+        *,
+        connector_name: str | None = None,
+        connector_mention_selected: bool | None = None,
     ) -> Reply | None:
         """Recover after a post-submit failure by reloading (if chat URL exists) or harvesting in-flight response."""
         try:
@@ -880,6 +1113,9 @@ class BrowserChat:
                                 "recovered_after_submit": True,
                                 "chat_url": self.chat_url,
                                 "selector_hits": selector_hits,
+                                "connector_name": connector_name,
+                                "connector_mention_selected": connector_mention_selected,
+                                "connector_allows_clicked": 0,
                             },
                         )
                 await asyncio.sleep(0.5)

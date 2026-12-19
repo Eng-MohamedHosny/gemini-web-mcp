@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -14,6 +16,7 @@ from typing import Any, Literal
 from gemini_web.browser.backend_base import (
     AccountBackend,
     AuthBackendError,
+    BackendError,
     ChatGoneError,
     ChatHandle,
     ProfileLockedError,
@@ -21,6 +24,8 @@ from gemini_web.browser.backend_base import (
     Reply,
     TransientBackendError,
 )
+
+ProgressCallback = Callable[[str], Awaitable[None]]
 from gemini_web.browser.gemini_dom import is_valid_chat_url
 from gemini_web.browser.ingest import (
     AttachmentSpec,
@@ -92,6 +97,32 @@ def _classify_error(exc: Exception) -> tuple[str, int, bool]:
     if any(k in msg for k in _AUTH_ERROR_KEYWORDS):
         return ("auth", 1800, True)
     return ("error", 180, False)
+
+
+def _filter_send_kwargs(send_fn: Any, candidate_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Forward only keyword arguments accepted by send_fn (or all if it accepts **kwargs)."""
+    try:
+        sig = inspect.signature(send_fn)
+    except (TypeError, ValueError):
+        return {k: v for k, v in candidate_kwargs.items() if v is not None}
+    params = sig.parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidate_kwargs)
+    return {k: v for k, v in candidate_kwargs.items() if k in params}
+
+
+async def _sleep_or_cancel(delay: float, cancel_event: asyncio.Event | None) -> bool:
+    """Sleep up to delay seconds; return True immediately if cancel_event is set."""
+    if cancel_event is None:
+        await asyncio.sleep(delay)
+        return False
+    if cancel_event.is_set():
+        return True
+    try:
+        await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+        return True
+    except asyncio.TimeoutError:
+        return False
 
 
 def _parse_cookie_input(
@@ -166,6 +197,8 @@ class AccountSlot:
     default_model: str = "neon"
     proxy: str | None = None
     enabled: bool = True
+    connector_ready: bool = False
+    connector_name: str | None = None
     backend: AccountBackend | None = None
     initialized: bool = False
     available_models: list[str] = field(default_factory=list)
@@ -184,6 +217,8 @@ class NeonSession:
     model: str
     chat: ChatHandle
     transport: str = "browser"
+    connector_ready: bool = False
+    connector_name: str | None = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     turns: int = 0
@@ -242,6 +277,8 @@ class AccountPool:
             "chat_id",
             "chat_metadata",
             "ingest_ledger",
+            "connector_ready",
+            "connector_name",
         }
         for sid, rec in entries.items():
             if not isinstance(sid, str) or not isinstance(rec, dict):
@@ -273,6 +310,8 @@ class AccountPool:
             "workspace_dir": session.workspace_dir,
             "model": session.model,
             "transport": session.transport,
+            "connector_ready": session.connector_ready,
+            "connector_name": session.connector_name,
             "turns": session.turns,
             "created_at": session.created_at,
             "updated_at": session.updated_at,
@@ -357,6 +396,12 @@ class AccountPool:
                         default_model=str(item.get("default_model") or "neon"),
                         proxy=item.get("proxy") or None,
                         enabled=bool(item.get("enabled", True)),
+                        connector_ready=bool(item.get("connector_ready", False)),
+                        connector_name=(
+                            str(item["connector_name"]).strip() or None
+                            if item.get("connector_name") is not None
+                            else None
+                        ),
                         backend=prev.backend if reuse_backend else None,
                         initialized=prev.initialized if reuse_backend else False,
                         available_models=list(prev.available_models) if reuse_backend else [],
@@ -453,7 +498,12 @@ class AccountPool:
             return bool(slot.backend.supports_native_uploads)
         return sess.transport == "browser"
 
-    def _ordered_candidates(self) -> list[AccountSlot]:
+    def _ordered_candidates(
+        self,
+        *,
+        prefer_connector: bool = False,
+        connector_required: bool = False,
+    ) -> list[AccountSlot]:
         now = time.time()
         enabled = [s for s in self.slots if s.enabled]
         if not enabled:
@@ -462,18 +512,52 @@ class AccountPool:
         self._rr_index = (self._rr_index + 1) % len(enabled)
         ready = [s for s in rotated if s.cooldown_until <= now]
         cooling = [s for s in rotated if s.cooldown_until > now]
+        if connector_required:
+            return [s for s in ready if s.transport == "browser" and s.connector_ready]
+        if prefer_connector:
+            ready_conn = [s for s in ready if s.transport == "browser" and s.connector_ready]
+            ready_browser = [s for s in ready if s.transport == "browser" and not s.connector_ready]
+            ready_other = [s for s in ready if s.transport != "browser"]
+            cooling_conn = [s for s in cooling if s.transport == "browser" and s.connector_ready]
+            cooling_browser = [s for s in cooling if s.transport == "browser" and not s.connector_ready]
+            cooling_other = [s for s in cooling if s.transport != "browser"]
+            return ready_conn + ready_browser + ready_other + cooling_conn + cooling_browser + cooling_other
         return ready + cooling
+
+    def _failover_candidates(
+        self,
+        failed_account: str,
+        *,
+        prefer_connector: bool = False,
+    ) -> list[AccountSlot]:
+        now = time.time()
+        eligible = [
+            s
+            for s in self.slots
+            if s.enabled and s.name != failed_account and s.cooldown_until <= now
+        ]
+        if not prefer_connector:
+            return eligible
+        conn = [s for s in eligible if s.transport == "browser" and s.connector_ready]
+        browser = [s for s in eligible if s.transport == "browser" and not s.connector_ready]
+        other = [s for s in eligible if s.transport != "browser"]
+        return conn + browser + other
 
     async def create_session(
         self,
         workspace_dir: str,
         model: str | None = None,
         account_name: str | None = None,
+        *,
+        prefer_connector: bool = False,
+        connector_required: bool = False,
     ) -> NeonSession:
         async with self._lock:
             if not self.slots:
                 self.reload_accounts()
             if not self.slots:
+                if connector_required:
+                    raise BackendError("No connector-ready Gemini Web account available")
                 raise RuntimeError(
                     f"No configured Gemini Web accounts found in {self.accounts_path}. "
                     "Run `grab_cookies.py --name web-account-1` to set up a browser profile."
@@ -481,10 +565,24 @@ class AccountPool:
 
             if account_name:
                 candidates = [s for s in self.slots if s.name == account_name and s.enabled]
-                if not candidates:
+                if connector_required:
+                    now = time.time()
+                    candidates = [
+                        s
+                        for s in candidates
+                        if s.transport == "browser" and s.connector_ready and s.cooldown_until <= now
+                    ]
+                    if not candidates:
+                        raise BackendError("No connector-ready Gemini Web account available")
+                elif not candidates:
                     raise RuntimeError(f"Requested account {account_name!r} not found or disabled.")
             else:
-                candidates = self._ordered_candidates()
+                candidates = self._ordered_candidates(
+                    prefer_connector=prefer_connector,
+                    connector_required=connector_required,
+                )
+                if connector_required and not candidates:
+                    raise BackendError("No connector-ready Gemini Web account available")
 
             errors: list[str] = []
             for slot in candidates:
@@ -492,6 +590,7 @@ class AccountPool:
                     backend = await self._ensure_backend(slot)
                     chat = await backend.new_chat(model or slot.default_model)
                     sid = f"neon-{uuid.uuid4().hex[:10]}"
+                    is_conn = bool(slot.connector_ready and backend.transport == "browser")
                     session = NeonSession(
                         session_id=sid,
                         account_name=slot.name,
@@ -499,6 +598,8 @@ class AccountPool:
                         model=chat.model,
                         chat=chat,
                         transport=backend.transport,
+                        connector_ready=is_conn,
+                        connector_name=slot.connector_name if is_conn else None,
                     )
                     self.sessions[sid] = session
                     self.save_session(sid)
@@ -512,6 +613,10 @@ class AccountPool:
                     slot.cooldown_until = time.time() + cd
                     errors.append(f"{slot.name}: {exc}")
 
+            if connector_required:
+                raise BackendError(
+                    "No connector-ready Gemini Web account available: " + " | ".join(errors)
+                )
             raise RuntimeError("All Gemini Web accounts failed to initialize: " + " | ".join(errors))
 
     def get_session(self, session_id: str) -> NeonSession:
@@ -550,6 +655,8 @@ class AccountPool:
 
             raw_ledger = rec.get("ingest_ledger")
             ledger = dict(raw_ledger) if isinstance(raw_ledger, dict) else {}
+            is_conn = bool(slot.connector_ready and backend.transport == "browser")
+            saved_conn_name = str(rec.get("connector_name") or "").strip() or None
             session = NeonSession(
                 session_id=session_id,
                 account_name=slot.name,
@@ -557,6 +664,8 @@ class AccountPool:
                 model=chat.model,
                 chat=chat,
                 transport=backend.transport,
+                connector_ready=is_conn,
+                connector_name=(slot.connector_name or saved_conn_name) if is_conn else None,
                 created_at=float(rec.get("created_at") or time.time()),
                 updated_at=float(rec.get("updated_at") or time.time()),
                 turns=int(rec.get("turns") or 0),
@@ -564,6 +673,32 @@ class AccountPool:
             )
             self.sessions[session_id] = session
             return session
+
+    async def send(
+        self,
+        session_id: str,
+        prompt: str,
+        *,
+        files: list[Path] | None = None,
+        thinking_level: str | None = None,
+        timeout: float = 300.0,
+        connector_name: str | None = None,
+        attach_connector: bool = False,
+        cancel_event: asyncio.Event | None = None,
+        progress_cb: ProgressCallback | None = None,
+    ) -> tuple[Reply, NeonSession, bool]:
+        """Alias for send_with_failover supporting connector and cancellation controls."""
+        return await self.send_with_failover(
+            session_id,
+            prompt,
+            files=files,
+            thinking_level=thinking_level,
+            timeout=timeout,
+            connector_name=connector_name,
+            attach_connector=attach_connector,
+            cancel_event=cancel_event,
+            progress_cb=progress_cb,
+        )
 
     async def send_with_failover(
         self,
@@ -573,33 +708,71 @@ class AccountPool:
         files: list[Path] | None = None,
         thinking_level: str | None = None,
         timeout: float = 300.0,
+        connector_name: str | None = None,
+        attach_connector: bool = False,
+        cancel_event: asyncio.Event | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> tuple[Reply, NeonSession, bool]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Cancelled by caller")
+
         session = await self.get_or_restore_session(session_id)
         primary_slot = self._get_slot(session.account_name)
+        is_connector_turn = connector_name is not None
 
-        async def _attempt_primary(send_prompt: str) -> Reply:
+        def _build_kwargs(
+            chat: ChatHandle,
+            *,
+            cur_connector_name: str | None,
+            cur_attach_connector: bool,
+        ) -> dict[str, Any]:
+            kw: dict[str, Any] = {
+                "files": files,
+                "thinking_level": thinking_level,
+                "timeout": timeout,
+            }
+            if cur_connector_name is not None:
+                kw["connector_name"] = cur_connector_name
+            if cur_attach_connector and cur_connector_name is not None:
+                kw["attach_connector"] = True
+            if cancel_event is not None:
+                kw["cancel_event"] = cancel_event
+            if progress_cb is not None:
+                kw["progress_cb"] = progress_cb
+            return _filter_send_kwargs(chat.send, kw)
+
+        async def _attempt_primary(
+            send_prompt: str,
+            *,
+            cur_connector_name: str | None,
+            cur_attach_connector: bool,
+        ) -> Reply:
+            kw = _build_kwargs(
+                session.chat,
+                cur_connector_name=cur_connector_name,
+                cur_attach_connector=cur_attach_connector,
+            )
             try:
-                return await session.chat.send(
-                    send_prompt,
-                    files=files,
-                    thinking_level=thinking_level,
-                    timeout=timeout,
-                )
+                return await session.chat.send(send_prompt, **kw)
             except TransientBackendError as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Cancelled by caller") from exc
                 if not exc.submitted:
-                    await asyncio.sleep(1.5)
-                    return await session.chat.send(
-                        send_prompt,
-                        files=files,
-                        thinking_level=thinking_level,
-                        timeout=timeout,
-                    )
+                    if await _sleep_or_cancel(1.5, cancel_event):
+                        raise asyncio.CancelledError("Cancelled by caller") from exc
+                    return await session.chat.send(send_prompt, **kw)
                 raise
 
         try:
             try:
-                resp = await _attempt_primary(prompt)
+                resp = await _attempt_primary(
+                    prompt,
+                    cur_connector_name=connector_name,
+                    cur_attach_connector=attach_connector,
+                )
             except ChatGoneError:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Cancelled by caller")
                 # Chat deleted or Apps Activity off: open fresh chat on SAME account with system note
                 if primary_slot is None:
                     raise
@@ -611,7 +784,11 @@ class AccountPool:
                     f"[System note: Prior chat URL for session {session.session_id} was unavailable; "
                     f"started a fresh chat on the same account.]\n\n{prompt}"
                 )
-                resp = await _attempt_primary(note_prompt)
+                resp = await _attempt_primary(
+                    note_prompt,
+                    cur_connector_name=connector_name,
+                    cur_attach_connector=bool(attach_connector or is_connector_turn),
+                )
 
             if primary_slot is not None:
                 primary_slot.success_count += 1
@@ -622,6 +799,9 @@ class AccountPool:
             return (resp, session, False)
 
         except Exception as primary_exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Cancelled by caller") from primary_exc
+
             category, cooldown_sec, reset_backend = _classify_error(primary_exc)
             failed_account = session.account_name
             if primary_slot is not None:
@@ -638,12 +818,10 @@ class AccountPool:
                     "not resubmitting to avoid duplicate prompts."
                 ) from primary_exc
 
-            now = time.time()
-            backups = [
-                s
-                for s in self.slots
-                if s.enabled and s.name != failed_account and s.cooldown_until <= now
-            ]
+            prefer_conn = bool(
+                is_connector_turn or (primary_slot is not None and primary_slot.connector_ready)
+            )
+            backups = self._failover_candidates(failed_account, prefer_connector=prefer_conn)
             if not backups:
                 raise RuntimeError(
                     f"Gemini Web send failed on account {failed_account!r} ({category}: {primary_exc}) "
@@ -655,10 +833,13 @@ class AccountPool:
                 async with self._lock:
                     backend = await self._ensure_backend(backup_slot)
                     new_chat = await backend.new_chat(session.model)
+                    is_conn = bool(backup_slot.connector_ready and backend.transport == "browser")
                     session.account_name = backup_slot.name
                     session.chat = new_chat
                     session.model = new_chat.model
                     session.transport = backend.transport
+                    session.connector_ready = is_conn
+                    session.connector_name = backup_slot.connector_name if is_conn else None
                     session.ingest_ledger.clear()
 
                 retry_prompt = prompt
@@ -669,12 +850,19 @@ class AccountPool:
                         f"Continue seamlessly with the request below.]\n\n{prompt}"
                     )
 
-                resp = await session.chat.send(
-                    retry_prompt,
-                    files=files,
-                    thinking_level=thinking_level,
-                    timeout=timeout,
+                if is_connector_turn and session.connector_ready:
+                    failover_conn_name = backup_slot.connector_name or connector_name
+                    failover_attach = True
+                else:
+                    failover_conn_name = None
+                    failover_attach = False
+
+                kw = _build_kwargs(
+                    session.chat,
+                    cur_connector_name=failover_conn_name,
+                    cur_attach_connector=failover_attach,
                 )
+                resp = await session.chat.send(retry_prompt, **kw)
                 backup_slot.success_count += 1
                 backup_slot.last_used_at = time.time()
                 backup_slot.last_error = None
@@ -682,6 +870,8 @@ class AccountPool:
                 self.save_session(session.session_id)
                 return (resp, session, True)
             except Exception as backup_exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Cancelled by caller") from backup_exc
                 b_cat, b_cd, b_reset = _classify_error(backup_exc)
                 backup_slot.error_count += 1
                 backup_slot.last_error = f"{b_cat}: {backup_exc}"
@@ -703,8 +893,15 @@ class AccountPool:
         timeout: float = 300.0,
         ingest_mode: str = "auto",
         max_ingest_mb: float = 2.5,
+        connector_name: str | None = None,
+        attach_connector: bool = False,
+        cancel_event: asyncio.Event | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> tuple[Reply, NeonSession, bool]:
         """Plan and execute single-stage or multi-stage receipt-verified ingestion with all-or-nothing failover."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Cancelled by caller")
+
         session = await self.get_or_restore_session(session_id)
         if not self.supports_native_uploads(session.session_id):
             raw_files = [spec.path for spec in (attachments or [])] or None
@@ -714,8 +911,13 @@ class AccountPool:
                 files=raw_files,
                 thinking_level=thinking_level,
                 timeout=timeout,
+                connector_name=connector_name,
+                attach_connector=attach_connector,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
             )
 
+        is_connector_turn = connector_name is not None
         limits = IngestLimits(
             max_total_ingest_bytes=max(500_000, int(max_ingest_mb * 1_000_000)),
         )
@@ -725,6 +927,9 @@ class AccountPool:
             workspace: IngestWorkspace,
             cur_prompt: str,
             cur_ledger: dict[str, dict[str, Any]],
+            *,
+            cur_connector_name: str | None = None,
+            cur_attach_connector: bool = False,
         ) -> tuple[Reply, dict[str, Any], dict[str, dict[str, Any]]]:
             plan = plan_ingest(
                 prompt=cur_prompt,
@@ -740,6 +945,8 @@ class AccountPool:
             final_reply: Reply | None = None
 
             async def _send_one_stage(stage: IngestStage) -> Reply:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Cancelled by caller")
                 stage_thinking = "low" if not stage.is_final else thinking_level
                 send_kwargs: dict[str, Any] = {
                     "files": stage.files or None,
@@ -748,12 +955,25 @@ class AccountPool:
                 }
                 if stage.preferred_model is not None and session.transport == "browser":
                     send_kwargs["model_override"] = stage.preferred_model
+                if cancel_event is not None:
+                    send_kwargs["cancel_event"] = cancel_event
+                if progress_cb is not None:
+                    send_kwargs["progress_cb"] = progress_cb
+                if stage.is_final:
+                    if cur_connector_name is not None:
+                        send_kwargs["connector_name"] = cur_connector_name
+                    if cur_attach_connector and cur_connector_name is not None:
+                        send_kwargs["attach_connector"] = True
+                filtered_kwargs = _filter_send_kwargs(session.chat.send, send_kwargs)
                 try:
-                    return await session.chat.send(stage.prompt, **send_kwargs)
+                    return await session.chat.send(stage.prompt, **filtered_kwargs)
                 except TransientBackendError as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError("Cancelled by caller") from exc
                     if not exc.submitted:
-                        await asyncio.sleep(1.5)
-                        return await session.chat.send(stage.prompt, **send_kwargs)
+                        if await _sleep_or_cancel(1.5, cancel_event):
+                            raise asyncio.CancelledError("Cancelled by caller") from exc
+                        return await session.chat.send(stage.prompt, **filtered_kwargs)
                     raise
 
             for stage in plan.stages:
@@ -830,9 +1050,15 @@ class AccountPool:
             try:
                 try:
                     resp, _, new_entries = await _execute_plan_on_current_chat(
-                        ws, prompt, dict(session.ingest_ledger)
+                        ws,
+                        prompt,
+                        dict(session.ingest_ledger),
+                        cur_connector_name=connector_name,
+                        cur_attach_connector=attach_connector,
                     )
                 except ChatGoneError:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError("Cancelled by caller")
                     if primary_slot is None:
                         raise
                     async with self._lock:
@@ -843,7 +1069,13 @@ class AccountPool:
                         f"[System note: Prior chat URL for session {session.session_id} was unavailable; "
                         f"started a fresh chat on the same account.]\n\n{prompt}"
                     )
-                    resp, _, new_entries = await _execute_plan_on_current_chat(ws, note_prompt, {})
+                    resp, _, new_entries = await _execute_plan_on_current_chat(
+                        ws,
+                        note_prompt,
+                        {},
+                        cur_connector_name=connector_name,
+                        cur_attach_connector=bool(attach_connector or is_connector_turn),
+                    )
 
                 if primary_slot is not None:
                     primary_slot.success_count += 1
@@ -854,6 +1086,9 @@ class AccountPool:
                 return (resp, session, False)
 
             except Exception as primary_exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Cancelled by caller") from primary_exc
+
                 category, cooldown_sec, reset_backend = _classify_error(primary_exc)
                 failed_account = session.account_name
                 if primary_slot is not None:
@@ -869,12 +1104,10 @@ class AccountPool:
                         "not resubmitting to avoid duplicate prompts."
                     ) from primary_exc
 
-                now = time.time()
-                backups = [
-                    s
-                    for s in self.slots
-                    if s.enabled and s.name != failed_account and s.cooldown_until <= now
-                ]
+                prefer_conn = bool(
+                    is_connector_turn or (primary_slot is not None and primary_slot.connector_ready)
+                )
+                backups = self._failover_candidates(failed_account, prefer_connector=prefer_conn)
                 if not backups:
                     raise RuntimeError(
                         f"Gemini Web staged send failed on account {failed_account!r} ({category}: {primary_exc}) "
@@ -886,10 +1119,13 @@ class AccountPool:
                     async with self._lock:
                         backend = await self._ensure_backend(backup_slot)
                         new_chat = await backend.new_chat(session.model)
+                        is_conn = bool(backup_slot.connector_ready and backend.transport == "browser")
                         session.account_name = backup_slot.name
                         session.chat = new_chat
                         session.model = new_chat.model
                         session.transport = backend.transport
+                        session.connector_ready = is_conn
+                        session.connector_name = backup_slot.connector_name if is_conn else None
                         session.ingest_ledger.clear()
 
                     retry_prompt = prompt
@@ -898,7 +1134,19 @@ class AccountPool:
                             f"[System note: Session {session.session_id} (workspace: {session.workspace_dir}) "
                             f"failed over to a fresh chat on backup account; all attachments are re-uploaded cleanly.]\n\n{prompt}"
                         )
-                    resp, _, new_entries = await _execute_plan_on_current_chat(ws, retry_prompt, {})
+                    if is_connector_turn and session.connector_ready:
+                        failover_conn_name = backup_slot.connector_name or connector_name
+                        failover_attach = True
+                    else:
+                        failover_conn_name = None
+                        failover_attach = False
+                    resp, _, new_entries = await _execute_plan_on_current_chat(
+                        ws,
+                        retry_prompt,
+                        {},
+                        cur_connector_name=failover_conn_name,
+                        cur_attach_connector=failover_attach,
+                    )
                     backup_slot.success_count += 1
                     backup_slot.last_used_at = time.time()
                     backup_slot.last_error = None
@@ -906,6 +1154,8 @@ class AccountPool:
                     self.save_session(session.session_id)
                     return (resp, session, True)
                 except Exception as backup_exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError("Cancelled by caller") from backup_exc
                     b_cat, b_cd, b_reset = _classify_error(backup_exc)
                     backup_slot.error_count += 1
                     backup_slot.last_error = f"{b_cat}: {backup_exc}"
@@ -957,6 +1207,8 @@ class AccountPool:
                     "authuser": s.authuser,
                     "default_model": s.default_model,
                     "enabled": s.enabled,
+                    "connector_ready": s.connector_ready,
+                    "connector_name": s.connector_name,
                     "initialized": s.initialized,
                     "available_models": s.available_models,
                     "cooling_down_seconds": max(0, int(s.cooldown_until - now)),
@@ -972,6 +1224,8 @@ class AccountPool:
                     "session_id": sess.session_id,
                     "account": sess.account_name,
                     "transport": sess.transport,
+                    "connector_ready": sess.connector_ready,
+                    "connector_name": sess.connector_name,
                     "model": sess.model,
                     "workspace_dir": sess.workspace_dir,
                     "turns": sess.turns,
@@ -983,6 +1237,8 @@ class AccountPool:
                     "session_id": rec.get("session_id", sid),
                     "account": rec.get("account_name"),
                     "transport": rec.get("transport", "browser"),
+                    "connector_ready": bool(rec.get("connector_ready", False)),
+                    "connector_name": rec.get("connector_name"),
                     "model": rec.get("model"),
                     "workspace_dir": rec.get("workspace_dir"),
                     "turns": rec.get("turns", 0),

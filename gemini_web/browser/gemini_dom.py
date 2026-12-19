@@ -72,6 +72,21 @@ SELECTORS: dict[str, list[str]] = {
         "simple-snack-bar",
         '[role="alert"]',
     ],
+    "connector_allow_btn": [
+        'button:text-is("Allow once"):not([disabled]):not([aria-disabled="true"]):visible',
+        'button:text-is("Allow"):not([disabled]):not([aria-disabled="true"]):visible',
+        'button:text-is("Always allow"):not([disabled]):not([aria-disabled="true"]):visible',
+        'button:text-is("السماح مرة واحدة"):not([disabled]):not([aria-disabled="true"]):visible',
+        'button:text-is("السماح"):not([disabled]):not([aria-disabled="true"]):visible',
+        'button:text-is("السماح دائماً"):not([disabled]):not([aria-disabled="true"]):visible',
+        'button:text-is("السماح دائما"):not([disabled]):not([aria-disabled="true"]):visible',
+    ],
+    "connector_menu_items": [
+        '[role="option"]',
+        '[role="menuitem"]',
+        "mat-option",
+        ".mention-item",
+    ],
 }
 
 # Canonical model aliases -> ordered match tokens (Latin first, then Arabic without harakat).
@@ -106,6 +121,28 @@ def normalize_ui_text(text: str) -> str:
     # Normalize alef variants for Arabic robustness
     stripped = stripped.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
     return re.sub(r"\s+", " ", stripped).strip().lower()
+
+
+# Exact normalized English & Arabic labels for Gemini Custom Connector consent buttons.
+ALLOW_PROMPT_LABELS: frozenset[str] = frozenset(
+    {
+        "allow once",
+        "allow",
+        "always allow",
+        "السماح مرة واحدة",
+        "السماح",
+        "السماح دايما",
+        "السماح دائما",
+    }
+)
+
+
+def is_allow_prompt_label(label: str) -> bool:
+    """Return True if label exactly matches an English/Arabic connector allow prompt after normalization."""
+    if not label:
+        return False
+    norm = normalize_ui_text(label).replace("ئ", "ي")
+    return norm in ALLOW_PROMPT_LABELS
 
 
 def is_valid_chat_url(url: str | None) -> bool:
@@ -210,6 +247,40 @@ INIT_SCRIPT = r"""
 
   const isVisible = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
 
+  const ALLOW_PROMPT_LABELS = new Set([
+    "allow once",
+    "allow",
+    "always allow",
+    "السماح مرة واحدة",
+    "السماح",
+    "السماح دايما",
+    "السماح دائما",
+  ]);
+
+  const normalizeAllowLabel = (text) =>
+    String(text || "")
+      .normalize("NFKD")
+      .replace(/\p{Mn}/gu, "")
+      .replace(/[أإآ]/g, "ا")
+      .replace(/ئ/g, "ي")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+
+  const findAllowButtons = () => {
+    const out = [];
+    const btns = document.querySelectorAll("button");
+    for (const btn of btns) {
+      if (!isVisible(btn)) continue;
+      if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+      const raw = (btn.innerText || btn.textContent || "").trim();
+      if (ALLOW_PROMPT_LABELS.has(normalizeAllowLabel(raw))) {
+        out.push({ btn, label: raw });
+      }
+    }
+    return out;
+  };
+
   window.__gwm = {
     state() {
       attachObs();
@@ -232,6 +303,7 @@ INIT_SCRIPT = r"""
       const errText = errBanner && isVisible(errBanner) ? (errBanner.innerText || "").trim().slice(0, 300) : null;
       const canvas = !!document.querySelector("immersive-panel, code-immersive-panel");
       const attachments = document.querySelectorAll("mat-basic-chip .gem-attachment-text, uploader-file-preview").length;
+      const allowPromptVisible = findAllowButtons().length > 0;
       return {
         url: location.href,
         attachments,
@@ -243,7 +315,18 @@ INIT_SCRIPT = r"""
         quietMs: Date.now() - lastMut,
         error: errText || null,
         canvas,
+        allowPromptVisible,
       };
+    },
+
+    clickAllowPrompt() {
+      const matches = findAllowButtons();
+      if (!matches.length) {
+        return { clicked: false, label: null };
+      }
+      const target = matches[matches.length - 1];
+      target.btn.click();
+      return { clicked: true, label: target.label };
     },
 
     domToMarkdown() {
